@@ -11,6 +11,7 @@ import type { NoticeLanguage } from "./languages.js";
 import type { NoticeKind, NoticeStore, PrivacyNotice } from "./notice.js";
 import { ACTIONS_SQL, NOW_SQL, PERIOD_SQL, type StatsStore, statsFromRows, TASKS_SQL, taskCountsFromRows, TOTALS_SQL } from "./stats.js";
 import type { Schema, SchemaReference, SchemaTable } from "./schema-check.js";
+import { nameParts } from "./sql-rows.js";
 import { postgresStore } from "./postgres.js";
 import type { ConsentEvent, DpdpStore } from "./store.js";
 import type { AgeStatus, SubjectStore } from "./subjects.js";
@@ -635,9 +636,17 @@ export function drizzleSchema(module: Record<string, unknown>): Schema {
     if (!is(value, Table)) continue;
     const name = getTableName(value);
     if (tables.has(name)) continue;
+    const composite = new Set((tableConfig(value)?.primaryKeys ?? []).flatMap((pk) => pk.columns.map((c) => c.name)));
     const columns = Object.entries(getTableColumns(value)).map(([key, column]) => {
       const type = ["string", "number", "boolean"].includes(column.dataType) ? (column.dataType as "string" | "number" | "boolean") : "other";
-      return { name: column.name, ...(key === column.name ? {} : { key }), notNull: column.notNull, type, sqlType: column.getSQLType() } as const;
+      return {
+        name: column.name,
+        ...(key === column.name ? {} : { key }),
+        notNull: column.notNull,
+        type,
+        sqlType: column.getSQLType(),
+        ...(column.primary || composite.has(column.name) ? { primaryKey: true } : {}),
+      } as const;
     });
     const references = foreignKeys(value);
     tables.set(name, { name, columns, ...(references.length ? { references } : {}) });
@@ -657,17 +666,20 @@ function accessWhere(filter: AccessFilter) {
 
 /** A Drizzle table's foreign keys, for Postgres, MySQL and SQLite tables. */
 function foreignKeys(table: Table): SchemaReference[] {
-  const config = is(table, PgTable)
-    ? pgTableConfig(table)
-    : is(table, MySqlTable)
-      ? mysqlTableConfig(table)
-      : is(table, SQLiteTable)
-        ? sqliteTableConfig(table)
-        : undefined;
-  return (config?.foreignKeys ?? []).map((fk) => {
+  return (tableConfig(table)?.foreignKeys ?? []).map((fk) => {
     const ref = fk.reference();
-    return { columns: ref.columns.map((c) => c.name), table: getTableName(ref.foreignTable), ...(fk.onDelete ? { onDelete: fk.onDelete } : {}) };
+    return {
+      columns: ref.columns.map((c) => c.name),
+      table: getTableName(ref.foreignTable),
+      targetColumns: ref.foreignColumns.map((c) => c.name),
+      ...(fk.onDelete ? { onDelete: fk.onDelete } : {}),
+    };
   });
+}
+
+/** A Drizzle table's foreign keys and composite primary keys, for Postgres, MySQL and SQLite tables. */
+function tableConfig(table: Table) {
+  return is(table, PgTable) ? pgTableConfig(table) : is(table, MySqlTable) ? mysqlTableConfig(table) : is(table, SQLiteTable) ? sqliteTableConfig(table) : undefined;
 }
 
 /** Rows from `db.execute()`, whichever Postgres driver Drizzle wraps. */
@@ -690,6 +702,8 @@ export function drizzleData(db: AnyPgDatabase, options: { schema?: Record<string
     for (const c of table.columns) if (/\[\]$/.test(c.sqlType ?? "")) arrayColumns.add(`${table.name}\u0000${c.key ?? c.name}`);
   }
   const col = (table: string, name: string) => sql.identifier(columnsByTable.get(table)?.get(name) ?? name);
+  // `auth.users` is table users in schema auth, not one table named "auth.users".
+  const from = (table: string) => sql.join(nameParts(table, '"').map((part) => sql.identifier(part)), sql`.`);
   const where = (table: string, subjectColumn: string, subjectId: string) =>
     sql`${col(table, subjectColumn)} = ${subjectId}`;
 
@@ -701,7 +715,7 @@ export function drizzleData(db: AnyPgDatabase, options: { schema?: Record<string
         sql`, `,
       );
       const result = await db.execute(
-        sql`SELECT ${select} FROM ${sql.identifier(table)} WHERE ${where(table, subjectColumn, subjectId)}`,
+        sql`SELECT ${select} FROM ${from(table)} WHERE ${where(table, subjectColumn, subjectId)}`,
       );
       return rowsOf(result);
     },
@@ -712,7 +726,7 @@ export function drizzleData(db: AnyPgDatabase, options: { schema?: Record<string
         sql`, `,
       );
       const result = await db.execute(
-        sql`UPDATE ${sql.identifier(table)} SET ${set} WHERE ${where(table, subjectColumn, subjectId)} RETURNING 1`,
+        sql`UPDATE ${from(table)} SET ${set} WHERE ${where(table, subjectColumn, subjectId)} RETURNING 1`,
       );
       return rowsOf(result).length;
     },
@@ -729,13 +743,13 @@ export function drizzleData(db: AnyPgDatabase, options: { schema?: Record<string
       );
       const narrow = Object.entries(only).map(([c, v]) => sql` AND ${col(table, c)} = ${v}`);
       const result = await db.execute(
-        sql`UPDATE ${sql.identifier(table)} SET ${set} WHERE ${where(table, subjectColumn, subjectId)}${sql.join(narrow, sql``)} RETURNING 1`,
+        sql`UPDATE ${from(table)} SET ${set} WHERE ${where(table, subjectColumn, subjectId)}${sql.join(narrow, sql``)} RETURNING 1`,
       );
       return rowsOf(result).length;
     },
     async deleteRows(table, subjectColumn, subjectId) {
       const result = await db.execute(
-        sql`DELETE FROM ${sql.identifier(table)} WHERE ${where(table, subjectColumn, subjectId)} RETURNING 1`,
+        sql`DELETE FROM ${from(table)} WHERE ${where(table, subjectColumn, subjectId)} RETURNING 1`,
       );
       return rowsOf(result).length;
     },
