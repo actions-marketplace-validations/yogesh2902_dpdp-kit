@@ -33,7 +33,7 @@ export default defineConfig({
       table: "orders",
       subject: "user_id",
       fields: { address: { category: "contact", purposes: ["account"] } },
-      legalHold: { reason: "GST records", keep: "8y", then: "anonymise" },
+      legalHold: { reason: "GST records", keep: "8y", then: "anonymise" }, // CGST Act s.36: 72 months from the annual return's due date
     },
   },
 
@@ -64,6 +64,8 @@ Each purpose you hold personal data for.
 - **`legitimateUse`**: for a legitimate-use purpose, the clause of Section 7 it relies on, `"7(a)"` to `"7(i)"`. Purposes with `"7(a)"` accept [objections](../objections/). The audit warns when a legitimate use doesn't say.
 - **`retain`**: `"while-active"`, a duration such as `"1y"`, or `{ afterWithdrawal: "7d" }` for consent purposes. Durations use `h`, `d` or `y`. Section 8(7)(a) says to erase upon withdrawal, so keep `afterWithdrawal` to the delay your systems really need.
 - **`description`**: in plain words, what the purpose is and what it gives the person. Required for consent purposes when you build [notices](../notices/).
+- **`tracking`**: `"tracking"`, `"behavioural-monitoring"` or `"targeted-advertising"` when the purpose does what Section 9(3) bars for children, or `false` when it does none of them. With `children` set, such a purpose is refused for a child. See [Children](../children/).
+- **`childExempt`**: `{ item, note }`, the Fourth Schedule item (`"A1"` to `"A5"`, `"B1"` to `"B6"`) that exempts the purpose from Section 9(1) and 9(3), and how you limit it to the extent necessary. See [Children](../children/).
 
 ## data
 
@@ -71,7 +73,7 @@ Your tables, keyed by a name you choose.
 
 - **`table`**: the database table name.
 - **`subject`**: the column that identifies the person (the Data Principal), such as `id` or `user_id`.
-- **`fields`**: each personal column, with a `category` (`contact`, `identity`, `behavioural`…) and the `purposes` it's held for. Add `label` ("Mobile number") for how the [notice](../notices/) names it.
+- **`fields`**: each personal column, with a `category` (`contact`, `identity`, `behavioural`…) and the `purposes` it's held for. Add `label` ("Mobile number") for how the [notice](../notices/) names it, and `childSignal: true` when it can tell you a person is under 18, such as a date of birth.
 - **`legalHold`**: another law makes you keep these rows, for example tax or KYC records. Section 8(7) requires erasure "unless retention is necessary for compliance with any law". Held rows wait `keep`, then are anonymised or deleted, as `then` says.
 
 A field can say what it becomes when it's erased, with `erase`: `"null"` (the default), `"redact"` (the text `"[erased]"`), or `{ value }`, a fixed value or a function of the person, for `NOT NULL` or `UNIQUE` columns. See [Erasure and retention](../erasure/).
@@ -127,3 +129,37 @@ rights: {
 ## notice
 
 Links for the privacy notice, and translations. With it, dpdp-kit builds the notice from your purposes and fields, and `consent.grant()` records the version each person saw. See [Notices](../notices/).
+
+## inactivity
+
+Only for the classes of the Third Schedule: erase the data of people inactive for three years, after warning them (Rule 8(1)–(2)). Which class you are in is your own declaration.
+
+```ts
+inactivity: {
+  class: "e-commerce",          // or "online-gaming", "social-media"
+  keep: ["account", "wallet"],  // purposes whose data stays: account access and virtual tokens
+  // after: "3y", warnBefore: "7d"
+},
+```
+
+The audit fails when `after` is over three years or `warnBefore` under 48 hours. See [Inactivity erasure](../inactivity/).
+
+## children
+
+Turns on Section 9 for children and adults with a lawful guardian: age status, guardian consent, and refusing `tracking` purposes for children. Say your Part A class of the Fourth Schedule, if you have one:
+
+```ts
+children: { partA: "A3" }, // an educational institution; or children: {}
+```
+
+It needs the `dpdp_subjects` table. See [Children](../children/).
+
+## adultsOnly
+
+For a service that refuses anyone under 18, instead of `children`. Say how you refuse them:
+
+```ts
+adultsOnly: { note: "Date of birth asked at sign-up; anyone under 18 can't create an account" },
+```
+
+The audit stops asking for `children` because of a date of birth column, and the evidence report says the service refuses children and how. Recording a child's age status or a guardian's consent throws `adults-only`. See [Adults-only services](../children/#adults-only-services).

@@ -58,3 +58,25 @@ export function noticeParts(n: PrivacyNotice) {
 
 /** URLs in a line, split out so each screen can make them links. */
 export const splitLinks = (text: string) => text.split(/(https?:\/\/[^\s)]+)/g).map((part, i) => ({ text: part, url: i % 2 === 1 }));
+
+/**
+ * The day someone born on `birthDate` (`YYYY-MM-DD`) turns 18. Born on 29 February, they turn 18 on
+ * 1 March in a year without one, the later of the two days. Only this day is sent, never the birth date.
+ */
+export function adultOnFrom(birthDate: string): string | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(birthDate);
+  if (!m) return undefined;
+  const d = new Date(Date.UTC(Number(m[1]) + 18, Number(m[2]) - 1, Number(m[3])));
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString().slice(0, 10);
+}
+
+/** Whether `birthDate` is a real date (`YYYY-MM-DD`, not 30 February) no later than today in India. */
+export function birthOk(birthDate: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(birthDate);
+  if (!m) return false;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === birthDate && birthDate <= todayInIndia();
+}
+
+/** Today in India (`YYYY-MM-DD`), for date inputs. */
+export const todayInIndia = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());

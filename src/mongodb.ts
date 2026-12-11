@@ -11,6 +11,7 @@ import type { ConsentStats, StatsStore, TaskCounts } from "./stats.js";
 import type { ErasureTask, RightsRequest } from "./records.js";
 import type { Schema, SchemaColumn, SchemaTable } from "./schema-check.js";
 import type { ConsentAction, ConsentEvent, DpdpStore } from "./store.js";
+import { ageBases, byMethod, type Subject, type SubjectCounts, type SubjectStore } from "./subjects.js";
 
 type Doc = Record<string, any>;
 
@@ -21,7 +22,7 @@ export interface MongoCollectionLike {
   findOne(filter: Doc, options?: Doc): Promise<Doc | null>;
   find(filter: Doc, options?: Doc): { toArray(): Promise<Doc[]> };
   replaceOne(filter: Doc, doc: Doc): Promise<{ matchedCount: number }>;
-  updateOne(filter: Doc, update: Doc): Promise<{ matchedCount: number; modifiedCount: number }>;
+  updateOne(filter: Doc, update: Doc, options?: Doc): Promise<{ matchedCount: number; modifiedCount: number }>;
   updateMany(filter: Doc, update: Doc): Promise<{ matchedCount: number; modifiedCount: number }>;
   deleteMany(filter: Doc): Promise<{ deletedCount: number }>;
   aggregate(pipeline: Doc[]): { toArray(): Promise<Doc[]> };
@@ -44,6 +45,7 @@ const COLLECTIONS = {
   breaches: "dpdp_breaches",
   notices: "dpdp_breach_notices",
   privacyNotices: "dpdp_privacy_notices",
+  subjects: "dpdp_subjects",
 } as const;
 
 const INDEXES: Record<keyof typeof COLLECTIONS, Doc[]> = {
@@ -64,6 +66,11 @@ const INDEXES: Record<keyof typeof COLLECTIONS, Doc[]> = {
   ],
   breaches: [{ key: { status: 1, awareAt: -1 }, name: "dpdp_status_aware" }],
   privacyNotices: [{ key: { firstShownAt: 1, _id: 1 }, name: "dpdp_first_shown" }],
+  subjects: [
+    { key: { guardianId: 1 }, name: "dpdp_guardian" },
+    { key: { lastActiveAt: 1, _id: 1 }, name: "dpdp_last_active" },
+    { key: { ageStatus: 1, adultOn: 1, _id: 1 }, name: "dpdp_age_adult_on" },
+  ],
   notices: [
     { key: { breachId: 1, subjectId: 1 }, name: "dpdp_breach_subject", unique: true },
     { key: { breachId: 1, status: 1, addedAt: 1, subjectId: 1 }, name: "dpdp_breach_status" },
@@ -76,13 +83,30 @@ const resolveDb = (source: MongoDbSource): MongoDbLike => {
   return db;
 };
 
-/**
- * Create the indexes dpdp-kit's collections need. The store does this itself before its first
- * write; call it from a migration or deploy script if your app user can't create indexes.
- */
-export async function createMongoIndexes(source: MongoDbSource): Promise<void> {
+type CollectionKey = keyof typeof COLLECTIONS;
+
+async function indexCollections(source: MongoDbSource, keys: readonly CollectionKey[]): Promise<void> {
   const db = resolveDb(source);
-  await Promise.all(Object.entries(INDEXES).map(([k, specs]) => db.collection(COLLECTIONS[k as keyof typeof COLLECTIONS]).createIndexes(specs)));
+  await Promise.all(keys.map((k) => db.collection(COLLECTIONS[k]).createIndexes(INDEXES[k])));
+}
+
+export interface MongoIndexOptions {
+  /**
+   * Also create `dpdp_subjects` and its indexes, which only children's data and inactivity erasure
+   * use. Default true; pass false for an app that uses neither, so the collection isn't created.
+   */
+  subjects?: boolean;
+}
+
+/**
+ * Create the indexes dpdp-kit's collections need. The store does this itself: before its first use
+ * for every collection but `dpdp_subjects`, and before its first per-person call (children's data,
+ * inactivity) for that one. Call it from a migration or deploy script if your app user can't create
+ * indexes.
+ */
+export async function createMongoIndexes(source: MongoDbSource, options: MongoIndexOptions = {}): Promise<void> {
+  const keys = (Object.keys(INDEXES) as CollectionKey[]).filter((k) => k !== "subjects" || options.subjects !== false);
+  await indexCollections(source, keys);
 }
 
 /** Duplicate key errors: code 11000, on the error or in the server's response. */
@@ -119,6 +143,21 @@ const REQUEST_DATES = ["openedAt", "dueAt", "closedAt"];
 const TASK_DATES = ["createdAt", "dueAt", "claimedAt", "doneAt"];
 const ACCESS_DATES = ["at"];
 const NOTICE_DATES = ["addedAt", "sentAt"];
+const SUBJECT_DATES = ["lastActiveAt", "warnedAt", "updatedAt"];
+/** The optional columns `putSubject` writes, unset when absent. */
+const SUBJECT_OPTIONAL = ["ageStatus", "adultOn", "guardianId", "warnedAt"] as const;
+
+/** Whether a subject's inactivity warning still counts: given after their last activity. */
+const WARNED: Doc = {
+  $and: [
+    { $ne: [{ $ifNull: ["$warnedAt", null] }, null] },
+    { $or: [{ $eq: [{ $ifNull: ["$lastActiveAt", null] }, null] }, { $gt: ["$warnedAt", "$lastActiveAt"] }] },
+  ],
+};
+const subjectFromDoc = (d: Doc): Subject => {
+  const s = fromDoc<Subject>(d, SUBJECT_DATES, "subjectId");
+  return { ...s, data: s.data ?? {} };
+};
 
 const requestDoc = (r: RightsRequest) => {
   const { id, ...rest } = r;
@@ -147,14 +186,25 @@ const BATCH = 1000;
  * const store = mongoStore(() => mongoose.connection.db); // Mongoose, before or after connecting
  * ```
  */
-export function mongoStore(source: MongoDbSource): DpdpStore & AccessLogStore & BreachStore & NoticeStore & StatsStore {
+export function mongoStore(source: MongoDbSource): DpdpStore & AccessLogStore & BreachStore & NoticeStore & StatsStore & SubjectStore {
+  // `dpdp_subjects` gets its indexes (which creates it) only once a per-person method is called, so
+  // an app that uses neither children's data nor inactivity erasure never has the collection.
   let ready: Promise<void> | undefined;
-  const col = async (name: keyof typeof COLLECTIONS) => {
-    ready ??= createMongoIndexes(source).catch((err: unknown) => {
-      ready = undefined; // try again next time
-      throw err;
-    });
-    await ready;
+  let subjectsReady: Promise<void> | undefined;
+  const col = async (name: CollectionKey) => {
+    if (name === "subjects") {
+      subjectsReady ??= indexCollections(source, ["subjects"]).catch((err: unknown) => {
+        subjectsReady = undefined; // try again next time
+        throw err;
+      });
+      await subjectsReady;
+    } else {
+      ready ??= createMongoIndexes(source, { subjects: false }).catch((err: unknown) => {
+        ready = undefined; // try again next time
+        throw err;
+      });
+      await ready;
+    }
     return resolveDb(source).collection(COLLECTIONS[name]);
   };
 
@@ -384,6 +434,113 @@ export function mongoStore(source: MongoDbSource): DpdpStore & AccessLogStore & 
         ])
         .toArray();
       return clean({ total: r?.total ?? 0, sent: r?.sent ?? 0, firstSentAt: toIso(r?.first), lastSentAt: toIso(r?.last) }) as NoticeCounts;
+    },
+
+    async getSubject(subjectId) {
+      const doc = await (await col("subjects")).findOne({ _id: subjectId });
+      return doc ? subjectFromDoc(doc) : undefined;
+    },
+    async putSubject(subject, expectedVersion, at) {
+      const subjects = await col("subjects");
+      const set = clean({
+        ageStatus: subject.ageStatus,
+        adultOn: subject.adultOn,
+        guardianId: subject.guardianId,
+        warnedAt: toDate(subject.warnedAt),
+        data: subject.data ?? {},
+        version: (expectedVersion ?? 0) + 1,
+        updatedAt: new Date(at),
+      });
+      if (expectedVersion === undefined) {
+        try {
+          await subjects.insertOne({ _id: subject.subjectId, ...set });
+          return true;
+        } catch (err) {
+          if (isDuplicateKey(err)) return false;
+          throw err;
+        }
+      }
+      const unset = Object.fromEntries(SUBJECT_OPTIONAL.filter((k) => subject[k] === undefined).map((k) => [k, ""]));
+      const update = Object.keys(unset).length ? { $set: set, $unset: unset } : { $set: set };
+      return (await subjects.updateOne({ _id: subject.subjectId, version: expectedVersion }, update)).matchedCount === 1;
+    },
+    async touchSubject(subjectId, at) {
+      const subjects = await col("subjects");
+      const when = new Date(at);
+      const touch = () =>
+        subjects.updateOne({ _id: subjectId }, { $max: { lastActiveAt: when }, $setOnInsert: { data: {}, version: 1, updatedAt: when } }, { upsert: true });
+      try {
+        await touch();
+      } catch (err) {
+        // Two first touches at once: one inserted, so the other now updates.
+        if (!isDuplicateKey(err)) throw err;
+        await touch();
+      }
+    },
+    async listInactive(filter) {
+      const docs = await (await col("subjects"))
+        .find(
+          {
+            lastActiveAt: { $lt: new Date(filter.before) },
+            $expr: filter.warned ? WARNED : { $not: [WARNED] },
+            ...(filter.after
+              ? { $or: [{ lastActiveAt: { $gt: new Date(filter.after.lastActiveAt) } }, { lastActiveAt: new Date(filter.after.lastActiveAt), _id: { $gt: filter.after.subjectId } }] }
+              : {}),
+          },
+          { sort: { lastActiveAt: 1, _id: 1 }, limit: filter.limit },
+        )
+        .toArray();
+      return docs.map(subjectFromDoc);
+    },
+    async listWards(guardianId) {
+      return (await (await col("subjects")).find({ guardianId }, { sort: { _id: 1 } }).toArray()).map(subjectFromDoc);
+    },
+    async deleteSubject(subjectId) {
+      // By _id, which needs no index: deleting an account doesn't create the collection for nothing.
+      return (await resolveDb(source).collection(COLLECTIONS.subjects).deleteMany({ _id: subjectId })).deletedCount === 1;
+    },
+    async listComingOfAge(filter) {
+      const docs = await (await col("subjects"))
+        .find({ ageStatus: "child", adultOn: { $lte: filter.on } }, { sort: { adultOn: 1, _id: 1 }, limit: filter.limit })
+        .toArray();
+      return docs.map(subjectFromDoc);
+    },
+    async countVerifiedGuardians() {
+      const docs = await (await col("subjects"))
+        .aggregate([
+          { $match: { guardianId: { $type: "string" }, "data.guardian.verified.method": { $type: "string" } } },
+          { $group: { _id: "$data.guardian.verified.method", n: { $sum: 1 } } },
+        ])
+        .toArray();
+      return byMethod(docs.map((d) => ({ method: d._id, count: d.n })));
+    },
+    async countAgeBases() {
+      const docs = await (await col("subjects"))
+        .aggregate([{ $group: { _id: { s: "$ageStatus", b: "$data.age.basis" }, n: { $sum: 1 } } }])
+        .toArray();
+      return ageBases(docs.map((d) => ({ ageStatus: d._id?.s, basis: d._id?.b, count: d.n })));
+    },
+    async countSubjects() {
+      const count = (status: string) => ({ $sum: { $cond: [{ $eq: [{ $ifNull: ["$ageStatus", null] }, status] }, 1, 0] } });
+      const [r] = await (await col("subjects"))
+        .aggregate([
+          {
+            $group: {
+              _id: null,
+              total: { $sum: 1 },
+              adult: count("adult"),
+              child: count("child"),
+              guardedAdult: count("guarded-adult"),
+              warned: { $sum: { $cond: [WARNED, 1, 0] } },
+            },
+          },
+        ])
+        .toArray();
+      const total = r?.total ?? 0;
+      const adult = r?.adult ?? 0;
+      const child = r?.child ?? 0;
+      const guardedAdult = r?.guardedAdult ?? 0;
+      return { total, adult, child, guardedAdult, unknown: total - adult - child - guardedAdult, warned: r?.warned ?? 0 } satisfies SubjectCounts;
     },
   };
 }

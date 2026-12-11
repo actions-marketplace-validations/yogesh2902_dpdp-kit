@@ -11,7 +11,13 @@ npm install dpdp-kit
 
 ## 2. Declare your data
 
-Create `dpdp.config.ts` at the root of your project. List each purpose you hold personal data for, then map each personal field to its purposes:
+Write a first draft of `dpdp.config.ts` from your Drizzle, Prisma, Mongoose or SQL schema (for Supabase, `supabase/migrations`):
+
+```bash
+npx dpdp-kit init
+```
+
+It maps the columns that look personal to one purpose, and marks with a TODO what only you can decide. See [Start with init](../audit/#start-with-init). Then list each purpose you really hold personal data for, and map each personal field to its purposes:
 
 ```ts
 // dpdp.config.ts
@@ -48,7 +54,7 @@ Every option is explained in [Declare your data](../config/).
 npx dpdp-kit audit --schema src/db/schema.ts
 ```
 
-It exits with code 1 on errors, so it can gate CI. `--schema` also compares the data map with your Drizzle schema, or your Prisma schema with `--schema prisma/schema.prisma`. See [Audit and CI](../audit/).
+It exits with code 1 on errors, so it can gate CI. `--schema` also compares the data map with your Drizzle schema, your Prisma schema with `--schema prisma/schema.prisma`, or your SQL with `--schema supabase/migrations`. See [Audit and CI](../audit/).
 
 ## 4. Create the dpdp instance
 

@@ -1,6 +1,6 @@
 {
   "name": "dpdp-kit",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Build India's DPDP Act 2023 into your Node.js backend: declared purposes, tamper-evident consent records, erasure plans and an audit you can run in CI.",
   "keywords": [
     "dpdp",
@@ -16,7 +16,27 @@
     "prisma",
     "mongodb",
     "mongoose",
-    "postgres"
+    "postgres",
+    "mysql",
+    "sqlite",
+    "express",
+    "nextjs",
+    "nestjs",
+    "fastify",
+    "hono",
+    "react",
+    "react-native",
+    "expo",
+    "typescript",
+    "aadhaar",
+    "pii",
+    "personal-data",
+    "data-privacy",
+    "consent-management",
+    "privacy-notice",
+    "audit",
+    "cli",
+    "github-action"
   ],
   "license": "MIT OR Apache-2.0",
   "repository": {

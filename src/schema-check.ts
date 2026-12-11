@@ -37,34 +37,95 @@ export interface SchemaTable {
   references?: readonly SchemaReference[];
 }
 
-/** Your database schema in a neutral shape. `drizzleSchema()`, `prismaSchema()` and `mongooseSchema()` build one. */
+/** Your database schema in a neutral shape. `drizzleSchema()`, `prismaSchema()`, `mongooseSchema()` and `sqlSchema()` build one. */
 export interface Schema {
   tables: readonly SchemaTable[];
+  /**
+   * The database schemas (namespaces) the source defines, from `sqlSchema()`: `public`, and any
+   * other it creates. A data map table in another schema, such as Supabase's `auth.users`, is managed
+   * outside your SQL, so the drift check doesn't look for it. `public.profiles` names `profiles`.
+   */
+  schemas?: readonly string[];
+}
+
+/**
+ * Whether a data map table lives in a database schema the schema source doesn't define, so it
+ * can't be checked: Supabase's `auth.users` against a project's SQL. Only SQL schemas say which
+ * database schemas they define; with any other source, every table is expected.
+ */
+export function outsideSchema(schema: Schema, table: string): boolean {
+  const dot = table.indexOf(".");
+  return schema.schemas !== undefined && dot > 0 && !schema.schemas.includes(table.slice(0, dot));
 }
 
 /** dpdp-kit's own tables (`dpdp_consent_events`…) are never checked. */
-const OWN_TABLE_PREFIX = "dpdp_";
+export const OWN_TABLE_PREFIX = "dpdp_";
 
 const matches = (column: SchemaColumn, name: string) => column.name === name || column.key === name;
 
-function parseNotPersonal(entries: readonly string[] | undefined) {
-  const columns = new Set<string>();
-  const tables = new Set<string>();
-  for (const entry of entries ?? []) {
-    const dot = entry.lastIndexOf(".");
-    if (dot <= 0) continue;
-    const table = entry.slice(0, dot);
-    const column = entry.slice(dot + 1);
-    if (column === "*") tables.add(table);
-    else columns.add(`${table}.${column}`);
+/**
+ * The table and column a `notPersonal` entry names, or undefined if it names nothing. Column names
+ * can hold dots (nested Mongoose paths: `users.address.city`), so each dot is tried as the split,
+ * left to right, until one names a real table and column.
+ */
+function resolveNotPersonal(entry: string, byName: Map<string, SchemaTable>): { table: SchemaTable; column?: SchemaColumn } | undefined {
+  for (let dot = entry.indexOf("."); dot > 0; dot = entry.indexOf(".", dot + 1)) {
+    const table = byName.get(entry.slice(0, dot));
+    const columnName = entry.slice(dot + 1);
+    if (!table) continue;
+    if (columnName === "*") return { table };
+    const column = table.columns.find((c) => matches(c, columnName));
+    if (column) return { table, column };
   }
-  return { columns, tables };
+  return undefined;
 }
 
-function strongest(a: PersonalGuess | undefined, b: PersonalGuess | undefined) {
+export function strongest(a: PersonalGuess | undefined, b: PersonalGuess | undefined) {
   if (!a) return b;
   if (!b) return a;
   return b.confidence === "strong" && a.confidence === "weak" ? b : a;
+}
+
+/**
+ * Why erasing this column with this setting would fail, judged from the schema, or undefined if it
+ * wouldn't (or can't be told: a function value is only known when it runs). `checkSchema()` reports
+ * these as errors, and `dpdp-kit init` picks an erase setting that has none, so the two agree.
+ * - `erase-not-null`: erasing writes NULL to a NOT NULL column.
+ * - `erase-type-mismatch`: erasing writes a value of another kind (text to a number column).
+ */
+export function eraseConflict(
+  erase: EraseWith | undefined,
+  column: SchemaColumn,
+): { code: "erase-not-null" } | { code: "erase-type-mismatch"; value: string | number | boolean; kind: "string" | "number" | "boolean"; columnType: string } | undefined {
+  const fixed = erase === undefined || erase === "null" ? null : erase === "redact" ? REDACTED : typeof erase.value === "function" ? undefined : erase.value;
+  if (fixed === undefined) return undefined; // a function: checked when it runs
+  if (fixed === null) return column.notNull ? { code: "erase-not-null" } : undefined;
+  const kind = typeof fixed as "string" | "number" | "boolean";
+  if (column.type && column.type !== "other" && column.type !== kind) return { code: "erase-type-mismatch", value: fixed, kind, columnType: column.type };
+  return undefined;
+}
+
+/**
+ * An erase setting that the column can't take fails only when the task runs, which is often a year
+ * after the withdrawal (Rule 8(3)). Catch it now, from the schema.
+ */
+function checkEraseAgainstColumn(erase: EraseWith | undefined, column: SchemaColumn, path: string, where: string, issues: Issue[]) {
+  const conflict = eraseConflict(erase, column);
+  if (conflict?.code === "erase-not-null") {
+    issues.push({
+      level: "error",
+      code: "erase-not-null",
+      path,
+      message: `${where} is NOT NULL, so erasing it to NULL will fail. Set erase: "redact" for text, or erase: { value: … } with something the column accepts.`,
+    });
+  } else if (conflict?.code === "erase-type-mismatch") {
+    issues.push({
+      level: "error",
+      code: "erase-type-mismatch",
+      path,
+      message: `${where} holds ${conflict.columnType} values, but erase writes a ${conflict.kind} (${JSON.stringify(conflict.value)}). Use erase: { value: … } with a ${conflict.columnType}.`,
+    });
+  }
 }
 
 /**
@@ -73,45 +134,19 @@ function strongest(a: PersonalGuess | undefined, b: PersonalGuess | undefined) {
  *   warnings), so a new `phone` column can't ship without a purpose;
  * - data map entries whose table or column no longer exists, so the map can't go stale.
  */
-/**
- * An erase setting that the column can't take fails only when the task runs, which is often a year
- * after the withdrawal (Rule 8(3)). Catch it now, from the schema.
- */
-function checkEraseAgainstColumn(erase: EraseWith | undefined, column: SchemaColumn, path: string, where: string, issues: Issue[]) {
-  const fixed = erase === undefined || erase === "null" ? null : erase === "redact" ? REDACTED : typeof erase.value === "function" ? undefined : erase.value;
-  if (fixed === undefined) return; // a function: checked when it runs
-  if (fixed === null) {
-    if (column.notNull) {
-      issues.push({
-        level: "error",
-        code: "erase-not-null",
-        path,
-        message: `${where} is NOT NULL, so erasing it to NULL will fail. Set erase: "redact" for text, or erase: { value: … } with something the column accepts.`,
-      });
-    }
-    return;
-  }
-  const kind = typeof fixed as "string" | "number" | "boolean";
-  if (column.type && column.type !== "other" && column.type !== kind) {
-    issues.push({
-      level: "error",
-      code: "erase-type-mismatch",
-      path,
-      message: `${where} holds ${column.type} values, but erase writes a ${kind} (${JSON.stringify(fixed)}). Use erase: { value: … } with a ${column.type}.`,
-    });
-  }
-}
-
 export function checkSchema(config: DpdpConfig<string>, schema: Schema): Issue[] {
   const issues: Issue[] = [];
   const byName = new Map<string, SchemaTable>();
   for (const table of schema.tables) if (!byName.has(table.name)) byName.set(table.name, table);
   for (const table of schema.tables) if (table.key && !byName.has(table.key)) byName.set(table.key, table);
+  if (schema.schemas) for (const table of schema.tables) if (!table.name.includes(".") && !byName.has(`public.${table.name}`)) byName.set(`public.${table.name}`, table);
+  const outside = (name: string) => outsideSchema(schema, name);
 
   // 1. The data map must point at real tables and columns.
   const mapped = new Map<string, SchemaColumn[]>();
   for (const [key, def] of Object.entries(config.data ?? {})) {
     const table = byName.get(def.table);
+    if (!table && outside(def.table)) continue; // e.g. auth.users: not in your SQL, so nothing to compare
     if (!table) {
       issues.push({
         level: "error",
@@ -150,14 +185,13 @@ export function checkSchema(config: DpdpConfig<string>, schema: Schema): Issue[]
   }
 
   // 2. notPersonal entries must still point at something.
-  const ignore = parseNotPersonal(config.notPersonal);
+  const ignoredTables = new Set<SchemaTable>();
+  const ignoredColumns = new Set<SchemaColumn>();
   for (const entry of config.notPersonal ?? []) {
-    const dot = entry.lastIndexOf(".");
-    const tableName = entry.slice(0, Math.max(dot, 0));
-    const columnName = entry.slice(dot + 1);
-    const table = byName.get(tableName);
-    const exists = table && (columnName === "*" || table.columns.some((c) => matches(c, columnName)));
-    if (!exists) {
+    const found = resolveNotPersonal(entry, byName);
+    if (found?.column) ignoredColumns.add(found.column);
+    else if (found) ignoredTables.add(found.table);
+    else {
       issues.push({
         level: "warning",
         code: "stale-not-personal",
@@ -169,13 +203,10 @@ export function checkSchema(config: DpdpConfig<string>, schema: Schema): Issue[]
 
   // 3. Every column that looks personal must be in the data map or in notPersonal.
   for (const table of new Set(byName.values())) {
-    const tableNames = table.key ? [table.name, table.key] : [table.name];
-    if (table.name.startsWith(OWN_TABLE_PREFIX) || tableNames.some((t) => ignore.tables.has(t))) continue;
+    if (table.name.startsWith(OWN_TABLE_PREFIX) || ignoredTables.has(table)) continue;
     const known = mapped.get(table.name) ?? [];
     for (const column of table.columns) {
-      if (known.includes(column)) continue;
-      const columnNames = column.key ? [column.name, column.key] : [column.name];
-      if (tableNames.some((t) => columnNames.some((c) => ignore.columns.has(`${t}.${c}`)))) continue;
+      if (known.includes(column) || ignoredColumns.has(column)) continue;
       const guess = strongest(guessPersonal(column.name), column.key ? guessPersonal(column.key) : undefined);
       if (!guess) continue;
       issues.push({
@@ -190,7 +221,7 @@ export function checkSchema(config: DpdpConfig<string>, schema: Schema): Issue[]
   }
 
   // 4. A table under a legal hold must survive deleting the rows it points at.
-  issues.push(...checkHeldReferences(config, byName));
+  issues.push(...checkHeldReferences(config, byName, outside));
 
   return issues;
 }
@@ -202,10 +233,12 @@ export function checkSchema(config: DpdpConfig<string>, schema: Schema): Issue[]
  * whose rows they are (so they can't be anonymised when the hold ends), and RESTRICT or NO ACTION
  * make the deletion fail for as long as the held rows exist.
  */
-function checkHeldReferences(config: DpdpConfig<string>, byName: Map<string, SchemaTable>): Issue[] {
+function checkHeldReferences(config: DpdpConfig<string>, byName: Map<string, SchemaTable>, outside: (name: string) => boolean): Issue[] {
   const issues: Issue[] = [];
   const entries = Object.entries(config.data ?? {});
-  const deleted = new Set(entries.filter(([, def]) => !def.legalHold).flatMap(([, def]) => (byName.get(def.table) ? [byName.get(def.table)!.name] : [])));
+  // A table outside your SQL (auth.users) is still deleted with the account when the data map has it.
+  const deletedName = (table: string) => byName.get(table)?.name ?? (outside(table) ? table : undefined);
+  const deleted = new Set(entries.filter(([, def]) => !def.legalHold).flatMap(([, def]) => (deletedName(def.table) ? [deletedName(def.table)!] : [])));
   for (const [key, def] of entries) {
     const hold = def.legalHold;
     const held = byName.get(def.table);

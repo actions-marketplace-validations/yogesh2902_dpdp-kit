@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`inactivity.countFrom`**: the earliest day the inactivity period counts from. Default `"2027-05-13"`, when Rule 8 comes into force; set `"2025-11-13"` if your lawyer reads the Third Schedule's "commencement" as the day the Rules were published. The audit errors (`invalid-inactivity-start`) on anything that isn't a day between the two. `RULES_PUBLISHED` is exported next to `RULES_COMMENCE`.
+- **`--schema` reads plain SQL**: a `.sql` file, or a folder of them read in name order, such as `supabase/migrations` or a `supabase db dump`. `audit --schema` checks it like the other schemas (unmapped personal columns, map entries that no longer exist, erase settings a column can't take, foreign keys that break a legal hold), and `init` writes a config from it. It reads `CREATE TABLE` and the `ALTER TABLE` changes after it (`ADD COLUMN [IF NOT EXISTS]`, `DROP COLUMN`, `RENAME`, `SET` / `DROP NOT NULL`, `TYPE`, `ADD` / `DROP CONSTRAINT`) and `DROP TABLE`, and skips functions, policies, triggers, `do $$` blocks and comments. Tables outside `public` keep their schema in the name (`billing.invoices`). Tables in a schema the SQL doesn't define, such as Supabase's `auth.users` and `storage.objects`, aren't looked for, but still count for account deletion in the legal-hold check. A folder with `.sql` files is read as SQL even if it holds code, and nothing under `supabase/functions/` is ever imported, so `--schema supabase` never runs Edge Functions. `sqlSchema(text)` is exported for use from code.
+- **`dpdp-kit init` finds Supabase projects** (`supabase/schemas/`, then `supabase/migrations/`, then `.sql` files in `supabase/`), and takes a foreign key to a people table outside the schema, such as `profiles.id` referencing `auth.users`, as whose rows they are.
+- **`adultsOnly: { note }`** for a service that refuses anyone under 18: it clears `children-config-missing` for a date of birth collected only to turn children away, the evidence report says the service refuses children and how (citing Fourth Schedule item B6), and recording a child's age status or a guardian's consent throws `adults-only`. The audit errors on an empty `note` (`adults-only-note-missing`) and on `adultsOnly` with `children` (`children-adults-only-conflict`). It doesn't touch `dpdp_subjects`.
+- **The evidence report lists people with no age status recorded** under "What needs attention" when `children` is set: they are treated as adults, which is dpdp-kit's default, not a legal position.
+
+### Changed
+
+- **Docs checked against the Gazette texts of the Act and the Rules** by Nidhi Bharti. Corrected: cross-border transfers (Section 16 restricts by notification), consent conditions (Section 6(1)), when the Act applies (Section 3), Rule 8(3) (a one-year minimum, then erasure), and how long consent records are kept. "Who does what" marks proof of consent, erasure and access logs as shared, adds missing citations (Sections 8(1), 8(4), 8(8), 8(11), Rule 9, Rule 13), and the homepage says penalties are maximums imposed only for significant breaches after an inquiry. Choices dpdp-kit makes where the law is silent or ambiguous (inactivity start, coming of age, no age recorded, children and legitimate uses) are labelled as its reading.
+- **Legal sources**: the corrigendum G.S.R. 892(E) corrects Rule 13(5) and Rule 23(1), not Rules 11 and 19 as the docs said. The Hindi corrigendum G.S.R. 113(E) (5 February 2026) and the Removal of Difficulties Order, 2026 (S.O. 5458(E), 6 October 2026: editorial changes to Sections 9(1) and 10(2)(c)(ii)) are listed; neither changes what dpdp-kit does.
+- `DpdpErrorCode` adds `"adults-only"`: an exhaustive `switch` over it needs the new case.
+- **`--schema` on a folder that holds both `.sql` files and TypeScript or JavaScript** reads the SQL, where 0.7 imported the modules as a Drizzle schema. It says so, and how to read the modules instead: point `--schema` at the schema file.
+- The Fourth Schedule item A4 description follows the Rules' wording: an individual in whose care children in a crèche or child day care centre are entrusted.
+
+## 0.7.0
+
+**A starter config in one command, children's data and inactivity erasure.** `npx dpdp-kit init` reads your schema and writes `dpdp.config.ts`. Section 9 (children and people with a lawful guardian, Rules 10 to 12) and Rule 8(1)–(2) (inactivity erasure) are built in; both apply from 13 May 2027. A 0.6 app that changes nothing keeps working: everything new is opt-in, and the new audit warnings don't fail `--strict` until 0.8.
+
+### Added
+
+- **`dpdp-kit init`**: reads your Prisma, Drizzle or Mongoose schema (found on its own, or `--schema`) and writes a starter `dpdp.config.ts`, with each personal-looking column mapped, whose rows they are, and erase settings the columns accept. The result passes the audit with no errors; TODOs mark what to check. `--out`, `--stdout`, `--force`; it won't overwrite a config.
+- **`--schema` takes a folder of Drizzle schema files**, and `notPersonal` names nested Mongoose paths.
+- **Children's data (Section 9, Rules 10 to 12)**, with `children` in the config:
+  - `dpdp.guardians`: `setAge()` (`"child"` until `adultOn`, `"adult"`, or `"guarded-adult"` for a person with disability who has a lawful guardian), `link()`, `verify()` through your `verifyGuardian` hook (Rule 10: the parent is an identifiable adult; Rule 11: the guardian was appointed), `status()`, `wards()`.
+  - A guardian consents with `consent.grant(wardId, purposes, { guardian })`. Their identity and how they were checked go into the consent record as `dpdp:*` evidence keys, so the hash chain covers them. A child's own consent doesn't count; only the guardian linked and verified now does.
+  - Purposes declare `tracking` (`"tracking"`, `"behavioural-monitoring"`, `"targeted-advertising"`): Section 9(3) refuses them for children, even with a parent's consent. `childExempt` marks a Fourth Schedule exemption, with the item and how you limit it.
+  - `consent.check()` says why a purpose is refused: `not-granted`, `objected`, `guardian-required` or `child-barred`. Guards answer 403 with the reason.
+  - Coming of age in `daily()` (`children.cameOfAge`, `subject.came-of-age`); guardian events; a section in the evidence report.
+  - HTTP: `GET` and `POST /age`, `GET /wards`, `POST /wards/:id/verify`, `POST /wards/:id/consents` and `/consents/withdraw`. Client: `age()`, `declareAge()`, `wards()`, `verifyWard()`, `grantForWard()`, `withdrawForWard()`.
+  - React and React Native: `<AgeQuestion>` (only the day someone turns 18 is sent, never the birth date), `<GuardianConsent>`, `<ConsentNotice ward>`, `useAge()`, `useWards()`.
+- **Inactivity erasure (Rule 8(1)–(2), Third Schedule)**, with `inactivity` in the config (`class`, `keep`, `after` default `"3y"`, `warnBefore` default `"7d"`):
+  - `dpdp.activity.touch()` and `import()`; activity is also recorded for the person's own accepted actions and signed-in HTTP routes, and never blocks them (`onActivityError`).
+  - `dpdp.inactivity.pending()` lists the warnings due, each with a drafted notice (and `sendTo`, the guardian, for a ward); you send them and call `markWarned()`. `status()` for one person.
+  - `daily()` schedules erasure of every purpose's fields except `keep`, never before the period ends and never without a recorded warning 48 hours earlier. The consents to those purposes end, recorded as a withdrawal by dpdp-kit. Someone who comes back stops it, even if a cancellation failed halfway.
+  - Events `inactivity.scheduled` and `inactivity.cancelled`; a section in the evidence report, with a gap for overdue warnings.
+- **Audit**: `children-config-missing`, `child-tracking-undeclared`, `child-legitimate-use`, `child-exemption-note-missing`, `inactivity-keep-empty` (warnings, from 0.7); `invalid-tracking`, `invalid-child-exemption`, `child-exemption-class-mismatch`, `invalid-inactivity-class`, `inactivity-period-too-long`, `inactivity-warning-too-short`, `inactivity-warning-too-long` (errors, only for the new settings).
+- **Storage**: one new table, `dpdp_subjects`, for every store (`SubjectStore`), used only with `children` or `inactivity`.
+
+### Changed
+
+- `ErasureReason` adds `"inactivity"`, and processor hooks may receive it (only with `inactivity`).
+- `consent.has()` is `check().allowed`. With `children`, `consent.active()` lists only the purposes that count.
+- Evidence keys starting `dpdp:` are dpdp-kit's own: passing one throws `reserved-evidence-key`.
+- `erasure.deleteAccount()` also removes the person's `dpdp_subjects` row.
+- `DailyReport` adds `inactivity` and `children`, and their step names in `skipped` and `errors`.
+- **CLI**: every command has `--help`, and an unknown option, a stray argument or an option missing its value now fails with exit 1 instead of being ignored.
+- **MongoDB**: the store creates `dpdp_subjects` only when a subject method is first used; `createMongoIndexes(db, { subjects: false })` leaves it out.
+
+### Upgrading from 0.6.x
+
+1. **Nothing to do** if you don't use the new features. The SQL stores never query `dpdp_subjects` then.
+2. **To use children's data or inactivity erasure**, add the table: `MIGRATE_0_6_DDL` (Postgres, from `dpdp-kit/postgres` or `dpdp-kit/drizzle`) or `subjects` in your Drizzle schema; the `DpdpSubject` model from `PRISMA_MODELS`; the `dpdp_subjects` statement in `MYSQL_DDL`; `SQLITE_DDL` again. MongoDB needs nothing. See [Storage](https://dpdp-kit.js.org/docs/storage/).
+3. **`export *` from `dpdp-kit/drizzle`** now includes `subjects`, so drizzle-kit generates a migration for it.
+4. **Types**: an exhaustive `switch` over `ErasureReason`, `DpdpErrorCode` or `DailyReport` steps needs the new cases; a hand-written `DpdpClient`, a full `Labels` object, or a mock typed as `Dpdp` needs the new members.
+5. **Evidence keys** starting `dpdp:` must be renamed.
+6. **CI scripts** that pass a misspelt or unknown option to `dpdp-kit` now fail: fix the option.
+
+## 0.6.1
+
+**Easier to find on npm.** More `keywords` in `package.json`: the stacks dpdp-kit supports (Express, Next.js, NestJS, Fastify, Hono, React, React Native, Expo, MySQL, SQLite, TypeScript) and the terms people search for (Aadhaar, PII, personal data, consent management, privacy notice, audit, CLI, GitHub Action). No changes to the library.
+
 ## 0.6.0
 
 **From the database to the consent screen.** A ready-made consent screen and privacy centre for React, Next.js and React Native, a typed client for the HTTP API, and stores on SQLite and MySQL. A 0.5 app that changes nothing keeps working; the one deliberate change is that warnings added in 0.5 now fail `--strict`, as 0.5 announced.

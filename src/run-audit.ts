@@ -67,9 +67,32 @@ export function formatGithubAnnotations(
     .join("\n");
 }
 
-/** Load a schema module and read its tables: Mongoose models it exports, or else Drizzle tables. */
+/** Supabase Edge Functions: server code (Deno), never a schema, and never imported. */
+const EDGE_FUNCTION = /(^|[\\/])supabase[\\/]functions([\\/]|$)/;
+
+/**
+ * Schema files in a folder, as drizzle-kit reads them: every module except declarations, tests and
+ * Supabase Edge Functions.
+ */
+function moduleFiles(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, encoding: "utf8" })
+    .filter((f) => /\.(ts|mts|cts|js|mjs|cjs)$/.test(f) && !/\.d\.[mc]?ts$/.test(f) && !/(^|[\\/])node_modules[\\/]/.test(f) && !/\.(test|spec)\./.test(f))
+    .sort()
+    .map((f) => join(dir, f))
+    .filter((f) => !EDGE_FUNCTION.test(resolve(f)));
+}
+
+/**
+ * Load a schema module, or every module in a folder, and read its tables: Mongoose models it
+ * exports, or else Drizzle tables.
+ */
 export async function loadDrizzleSchema(file: string): Promise<Schema> {
-  const mod = await loadModule(file);
+  if (EDGE_FUNCTION.test(resolve(file))) {
+    throw new Error(`${file} is a Supabase Edge Function, not a schema, so it isn't run. Point --schema at the .sql files that create your tables, e.g. supabase/migrations.`);
+  }
+  const mod = statSync(file).isDirectory()
+    ? Object.assign({}, ...(await Promise.all(moduleFiles(file).map(loadModule))))
+    : await loadModule(file);
   const { mongooseSchema } = await import("./mongodb.js");
   const mongoose = mongooseSchema(mod);
   if (mongoose.tables.length > 0) return mongoose;
@@ -81,7 +104,7 @@ export async function loadDrizzleSchema(file: string): Promise<Schema> {
   }
   const schema = drizzleSchema(mod);
   if (schema.tables.length === 0) {
-    throw new Error(`${file} exports no Drizzle tables or Mongoose models. Point --schema at the file that defines them.`);
+    throw new Error(`${file} exports no Drizzle tables or Mongoose models. Point --schema at the file or folder that defines them.`);
   }
   return schema;
 }
@@ -103,20 +126,167 @@ export async function loadPrismaSchema(path: string): Promise<Schema> {
   return schema;
 }
 
-/** A Prisma schema (.prisma file or a folder of them), or else a Drizzle schema module. */
-export function loadSchema(path: string): Promise<Schema> {
-  const prisma = path.endsWith(".prisma") || (statSync(path).isDirectory() && readdirSync(path, { recursive: true, encoding: "utf8" }).some((f) => f.endsWith(".prisma")));
-  return prisma ? loadPrismaSchema(path) : loadDrizzleSchema(path);
+/**
+ * Read plain SQL: a .sql file, or every .sql file in a folder (a migrations folder, such as
+ * supabase/migrations), in file name order, which is the order migration tools run them in.
+ */
+export async function loadSqlSchema(path: string): Promise<Schema> {
+  const files = statSync(path).isDirectory() ? sqlFiles(path).map((f) => join(path, f)) : [path];
+  const { sqlSchema } = await import("./sql-schema.js");
+  // A file needn't end with a semicolon, so each one ends its last statement.
+  const schema = sqlSchema(files.map((f) => readFileSync(f, "utf8")).join("\n;\n"));
+  if (schema.tables.length === 0) {
+    throw new Error(`${path} has no CREATE TABLE statements. Point --schema at the .sql file or folder (e.g. supabase/migrations) that creates your tables.`);
+  }
+  return schema;
 }
 
-const flagValue = (argv: readonly string[], flag: string) => {
-  const i = argv.indexOf(flag);
-  return i >= 0 ? argv[i + 1] : undefined;
+const sqlFiles = (dir: string) =>
+  readdirSync(dir, { recursive: true, encoding: "utf8" })
+    .filter((f) => f.endsWith(".sql") && !/(^|[\\/])node_modules[\\/]/.test(f))
+    .sort();
+
+/**
+ * A Prisma schema (.prisma file or a folder of them), plain SQL (a .sql file, or a folder with .sql
+ * files in it), or else a Drizzle or Mongoose schema module (a file, or a folder of them).
+ *
+ * A folder with .sql files is read as SQL even when it also holds TypeScript or JavaScript, so
+ * pointing at `supabase/` never runs its Edge Functions or other server code. `log` says so, and how
+ * to read the modules instead: point at the schema file itself.
+ */
+export function loadSchema(path: string, log?: (line: string) => void): Promise<Schema> {
+  const dir = statSync(path).isDirectory();
+  const prisma = path.endsWith(".prisma") || (dir && readdirSync(path, { recursive: true, encoding: "utf8" }).some((f) => f.endsWith(".prisma")));
+  if (prisma) return loadPrismaSchema(path);
+  if (path.endsWith(".sql")) return loadSqlSchema(path);
+  if (dir && sqlFiles(path).length > 0) {
+    const modules = moduleFiles(path);
+    if (modules.length > 0) {
+      log?.(
+        `Reading ${path} as SQL (its .sql files). It also holds code, which isn't run. ` +
+          `For a Drizzle schema or Mongoose models instead, point --schema at the file that defines them, e.g. ${relative(process.cwd(), modules[0]!)}.`,
+      );
+    }
+    return loadSqlSchema(path);
+  }
+  return loadDrizzleSchema(path);
+}
+
+/** A command's name, its `--help` text, and its options: `"value"` for `--out <file>`, `"switch"` for `--force`. */
+export interface CommandSpec {
+  name: string;
+  usage: string;
+  options: Record<string, "value" | "switch">;
+}
+
+/** The options a command was given: values by flag (`"--out"`), and the switches that are on. */
+export interface ParsedArgs {
+  values: Partial<Record<string, string>>;
+  switches: Set<string>;
+}
+
+/**
+ * Read a command's arguments. `--help` or `-h` logs the usage and returns 0; an unknown option, a
+ * stray argument, or an option missing its value logs what's wrong and returns 1. Values come as
+ * `--out file` or `--out=file`.
+ */
+export function parseArgs(argv: readonly string[], spec: CommandSpec, log: (line: string) => void): ParsedArgs | number {
+  if (argv.includes("--help") || argv.includes("-h")) {
+    log(spec.usage.trimEnd());
+    return 0;
+  }
+  const hint = `Run "dpdp-kit ${spec.name} --help" to see its options.`;
+  const parsed: ParsedArgs = { values: {}, switches: new Set() };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const flag = eq > 0 ? arg.slice(0, eq) : arg;
+    const kind = Object.hasOwn(spec.options, flag) ? spec.options[flag] : undefined;
+    if (!kind) {
+      log(`${arg.startsWith("-") ? `Unknown option ${flag}` : `Unexpected argument ${JSON.stringify(arg)}`} for dpdp-kit ${spec.name}.\n${hint}`);
+      return 1;
+    }
+    if (kind === "switch") {
+      if (eq > 0) {
+        log(`${flag} doesn't take a value.\n${hint}`);
+        return 1;
+      }
+      parsed.switches.add(flag);
+      continue;
+    }
+    const value = eq > 0 ? arg.slice(eq + 1) : argv[i + 1];
+    if (value === undefined || value === "" || (eq < 0 && value.startsWith("-"))) {
+      log(`${flag} needs a value.\n${hint}`);
+      return 1;
+    }
+    parsed.values[flag] = value;
+    if (eq < 0) i++;
+  }
+  return parsed;
+}
+
+const CONFIG_HELP = "--config <file>          Config file (default: dpdp.config.ts / .mts / .js / .mjs)";
+
+export const AUDIT_COMMAND: CommandSpec = {
+  name: "audit",
+  options: { "--config": "value", "--schema": "value", "--strict": "switch", "--format": "value" },
+  usage: `Usage: dpdp-kit audit [--config <file>] [--schema <file>] [--strict] [--format text|github]
+
+Checks your data map and purposes, and exits 1 on errors. With --schema, also compares the data map
+with your Drizzle, Prisma, Mongoose or plain SQL schema: personal-looking columns missing from the
+map, map entries that no longer exist, and erase settings a column can't take.
+
+Options:
+  ${CONFIG_HELP}
+  --schema <file>          Drizzle schema file (Postgres, MySQL or SQLite), e.g. src/db/schema.ts (or a
+                           folder of them), Prisma schema, e.g. prisma/schema.prisma (or a folder of
+                           .prisma files), a file that exports Mongoose models, e.g. src/models.ts,
+                           or plain SQL: a .sql file, or a folder of them run in name order, e.g.
+                           supabase/migrations (CREATE TABLE and ALTER TABLE are read; functions,
+                           policies and other statements are skipped). A folder with .sql files is
+                           read as SQL, and code in it is never run; for Drizzle or Mongoose, point
+                           at the schema file
+  --strict                 Fail on warnings too
+  --format text|github     github also prints GitHub Actions annotations, so problems show on the pull request
+  -h, --help               Show this help
+`,
+};
+
+export const SAFEGUARDS_COMMAND: CommandSpec = {
+  name: "safeguards",
+  options: { "--config": "value", "--strict": "switch" },
+  usage: `Usage: dpdp-kit safeguards [--config <file>] [--strict]
+
+Reports each security safeguard of Rule 6(1), (a) to (g): what your config records and what's missing.
+
+Options:
+  ${CONFIG_HELP}
+  --strict                 Exit 1 when a safeguard is missing or partly recorded
+  -h, --help               Show this help
+`,
+};
+
+export const EVIDENCE_COMMAND: CommandSpec = {
+  name: "evidence",
+  options: { "--config": "value", "--static": "switch", "--format": "value", "--out": "value" },
+  usage: `Usage: dpdp-kit evidence [--config <file>] [--static] [--format markdown|json] [--out <file>]
+
+Writes the parts of the evidence report that come from the config: purposes, the data map,
+processors and countries, Rule 6 safeguards, Rule 14 information, the audit and what needs
+attention. For consent counts, requests, erasure, the access review and breaches, call
+dpdp.evidence() in your app and pass it to formatEvidence(). Exits 1 when the audit has errors.
+
+Options:
+  ${CONFIG_HELP}
+  --static                 The config-only report (the only one the command line can write)
+  --format markdown|json   Markdown (the default) or JSON
+  --out <file>             Write the report to a file instead of printing it
+  -h, --help               Show this help
+`,
 };
 
 /** The config file from `--config` or the default names, or undefined after logging why not. */
-function configFile(argv: readonly string[], cwd: string, log: (line: string) => void): string | undefined {
-  const explicit = flagValue(argv, "--config");
+function configFile(explicit: string | undefined, cwd: string, log: (line: string) => void): string | undefined {
   const file = findConfig(cwd, explicit);
   if (file && existsSync(file)) return file;
   log(explicit ? `Config file not found: ${explicit}` : `No config found. Create one of: ${CONFIG_FILES.join(", ")}`);
@@ -125,14 +295,16 @@ function configFile(argv: readonly string[], cwd: string, log: (line: string) =>
 
 /** Run `dpdp-kit audit`. Returns the exit code: 1 when there are errors (or `--strict` and warnings). */
 export async function runAudit(argv: readonly string[], cwd: string, log: (line: string) => void): Promise<number> {
-  const schemaFlag = flagValue(argv, "--schema");
-  const strict = argv.includes("--strict");
-  const format = flagValue(argv, "--format") ?? "text";
+  const args = parseArgs(argv, AUDIT_COMMAND, log);
+  if (typeof args === "number") return args;
+  const schemaFlag = args.values["--schema"];
+  const strict = args.switches.has("--strict");
+  const format = args.values["--format"] ?? "text";
   if (format !== "text" && format !== "github") {
     log(`Unknown --format ${JSON.stringify(format)}. Use "text" or "github".`);
     return 1;
   }
-  const file = configFile(argv, cwd, log);
+  const file = configFile(args.values["--config"], cwd, log);
   if (!file) return 1;
   const schemaFile = schemaFlag ? resolve(cwd, schemaFlag) : undefined;
   if (schemaFile && !existsSync(schemaFile)) {
@@ -141,7 +313,7 @@ export async function runAudit(argv: readonly string[], cwd: string, log: (line:
   }
   const config = await loadConfig(file);
   const issues = audit(config);
-  if (schemaFile) issues.push(...checkSchema(config, await loadSchema(schemaFile)));
+  if (schemaFile) issues.push(...checkSchema(config, await loadSchema(schemaFile, log)));
   if (format === "github" && issues.length > 0) {
     log(formatGithubAnnotations(issues, { config: file, schema: schemaFile }, process.env.GITHUB_WORKSPACE ?? cwd));
   }
@@ -173,12 +345,14 @@ function compareMinor(a: string, b: string): number {
  * when a safeguard is missing or partly recorded.
  */
 export async function runSafeguards(argv: readonly string[], cwd: string, log: (line: string) => void): Promise<number> {
-  const file = configFile(argv, cwd, log);
+  const args = parseArgs(argv, SAFEGUARDS_COMMAND, log);
+  if (typeof args === "number") return args;
+  const file = configFile(args.values["--config"], cwd, log);
   if (!file) return 1;
   const report = safeguardsReport(await loadConfig(file));
   log(formatSafeguards(report));
   const gaps = report.some((s) => s.status === "missing" || s.status === "partly");
-  return argv.includes("--strict") && gaps ? 1 : 0;
+  return args.switches.has("--strict") && gaps ? 1 : 0;
 }
 
 /**
@@ -187,16 +361,18 @@ export async function runSafeguards(argv: readonly string[], cwd: string, log: (
  * (consent counts, requests, erasure, access review, breaches) need the app: `dpdp.evidence()`.
  */
 export async function runEvidence(argv: readonly string[], cwd: string, log: (line: string) => void): Promise<number> {
-  const format = flagValue(argv, "--format") ?? "markdown";
+  const args = parseArgs(argv, EVIDENCE_COMMAND, log);
+  if (typeof args === "number") return args;
+  const format = args.values["--format"] ?? "markdown";
   if (format !== "markdown" && format !== "json") {
     log(`Unknown --format ${JSON.stringify(format)}. Use "markdown" or "json".`);
     return 1;
   }
-  const file = configFile(argv, cwd, log);
+  const file = configFile(args.values["--config"], cwd, log);
   if (!file) return 1;
   const report = staticEvidence(await loadConfig(file));
   const text = format === "json" ? `${JSON.stringify(report, null, 2)}\n` : formatEvidence(report);
-  const out = flagValue(argv, "--out");
+  const out = args.values["--out"];
   if (out) {
     writeFileSync(resolve(cwd, out), text);
     log(`Wrote ${out}. It covers the config only; call dpdp.evidence() in your app for the records too.`);

@@ -14,7 +14,7 @@ const pkg = JSON.parse(readFileSync(join(here, "../package.json"), "utf8"));
 
 const NAV = [
   { group: "Getting started", pages: ["index", "quick-start"] },
-  { group: "Guides", pages: ["config", "audit", "notices", "consent", "objections", "erasure", "rights", "security", "breaches", "transfers", "guards", "http", "client", "react", "react-native", "events", "daily", "evidence", "storage"] },
+  { group: "Guides", pages: ["config", "audit", "notices", "consent", "objections", "erasure", "inactivity", "rights", "security", "breaches", "transfers", "children", "guards", "http", "client", "react", "react-native", "events", "daily", "evidence", "storage"] },
   { group: "Reference", pages: ["responsibility", "law", "roadmap"] },
 ];
 
@@ -27,7 +27,7 @@ const ICONS = {
 };
 
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-const slugify = (s) => s.toLowerCase().replace(/<[^>]+>/g, "").replace(/&[a-z]+;/g, "").replace(/[^a-z0-9\s-]/g, "").trim().replace(/\s+/g, "-");
+const slugify = (s) => s.toLowerCase().replace(/<[^>]+>/g, "").replace(/&#?[a-z0-9]+;/g, "").replace(/[^a-z0-9\s-]/g, "").trim().replace(/\s+/g, "-");
 
 async function highlight(code, lang) {
   const known = ["ts", "js", "bash", "yaml", "json", "jsonc", "sql"];

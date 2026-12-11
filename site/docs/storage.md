@@ -9,7 +9,7 @@ Add the tables to your schema so drizzle-kit creates them:
 
 ```ts
 // schema.ts
-export { accessLog, breachNotices, breaches, consentEvents, erasureTasks, privacyNotices, rightsRequests } from "dpdp-kit/drizzle";
+export { accessLog, breachNotices, breaches, consentEvents, erasureTasks, privacyNotices, rightsRequests, subjects } from "dpdp-kit/drizzle";
 ```
 
 If you don't use drizzle-kit, run `DPDP_DDL` (exported from `dpdp-kit/drizzle`). This works with any Drizzle Postgres driver: node-postgres, postgres.js, Neon and PGlite.
@@ -23,6 +23,9 @@ If you don't use drizzle-kit, run `DPDP_DDL` (exported from `dpdp-kit/drizzle`).
 | `dpdp_breaches` | personal data breaches and their deadlines (Rule 7) |
 | `dpdp_breach_notices` | who each breach affected, and whether they were told |
 | `dpdp_privacy_notices` | each privacy notice as shown, kept as proof (Section 6(10)) |
+| `dpdp_subjects` | per person: whether they are a child and who their guardian is (Section 9), and when they were last active (Rule 8(1)). Used only when the config sets `children` or `inactivity` |
+
+> **Upgrading from 0.6.x?** Nothing changes for an app that keeps its config. To use children's data or inactivity erasure, add `subjects` to your schema and generate a Drizzle migration, or run `MIGRATE_0_6_DDL` once (safe to run twice). With Prisma, add the new `DpdpSubject` model from `PRISMA_MODELS` and run `prisma migrate dev`. With MySQL, run the `dpdp_subjects` statement from `MYSQL_DDL`; with SQLite, `SQLITE_DDL` again. MongoDB needs nothing.
 
 > **Upgrading from 0.4.x?** Run `MIGRATE_0_5_DDL` once, or add `privacyNotices` to your schema and generate a Drizzle migration. The consent table then accepts [objections](../objections/), and [notices](../notices/) have somewhere to be saved. With Prisma, add the new `DpdpPrivacyNotice` model from `PRISMA_MODELS` and run `prisma migrate dev`. MongoDB needs nothing.
 
@@ -140,7 +143,8 @@ const dpdp = createDpdp({
 });
 ```
 
-- Records go into `dpdp_*` collections. The store creates their indexes before its first write, including the unique `(subjectId, seq)` index that keeps each consent chain from forking. Call `createMongoIndexes(db)` from a deploy script if the app's user can't create indexes.
+- Records go into `dpdp_*` collections. The store creates their indexes before its first write, including the unique `(subjectId, seq)` index that keeps each consent chain from forking. `dpdp_subjects` is the exception: its indexes, and so the collection, are created only when [children's data](../children/) or [inactivity erasure](../inactivity/) first use it, so an app with neither never has it.
+- Call `createMongoIndexes(db)` from a deploy script if the app's user can't create indexes. It creates every collection's indexes, `dpdp_subjects` included; pass `{ subjects: false }` to leave that one out when the config sets neither `children` nor `inactivity`.
 - In the data map, `table` is a collection, or a Mongoose model name with `schema`. Fields are document paths, so `"address.city"` works. With a Mongoose schema, `id` means `_id`.
 - Pass `ObjectId` to find people by an ObjectId `_id`. Ids that look like numbers also match number fields.
 - Erasure removes a field (`$unset`), or sets the field's `erase` replacement.

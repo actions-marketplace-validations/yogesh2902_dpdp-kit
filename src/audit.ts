@@ -1,5 +1,5 @@
-import { type DpdpConfig, LEGITIMATE_USES, type Retention } from "./config.js";
-import { durationMs, isDuration } from "./duration.js";
+import { CHILD_EXEMPTIONS, type DpdpConfig, indiaMidnight, LEGITIMATE_USES, type Retention, RULES_COMMENCE, RULES_PUBLISHED } from "./config.js";
+import { type Duration, durationMs, isDuration } from "./duration.js";
 import { isNoticeLanguage } from "./languages.js";
 import { ENGLISH_WORDING, type NoticeWording, REQUIRED_PLACEHOLDERS } from "./notice.js";
 import { guessPersonal } from "./personal.js";
@@ -59,7 +59,24 @@ export interface Issue {
     | "notice-description-missing"
     | "notice-label-missing"
     | "notice-translation-incomplete"
-    | "invalid-notice-language";
+    | "invalid-notice-language"
+    // Rule 8(1)–(2) and the Third Schedule: inactivity erasure, when config.inactivity is set
+    | "invalid-inactivity-class"
+    | "inactivity-period-too-long"
+    | "invalid-inactivity-start"
+    | "inactivity-warning-too-short"
+    | "inactivity-warning-too-long"
+    | "inactivity-keep-empty"
+    // Section 9 and the Fourth Schedule: children's data
+    | "children-config-missing"
+    | "child-tracking-undeclared"
+    | "child-exemption-note-missing"
+    | "child-legitimate-use"
+    | "child-exemption-class-mismatch"
+    | "invalid-child-exemption"
+    | "invalid-tracking"
+    | "adults-only-note-missing"
+    | "children-adults-only-conflict";
   /** Where in the config (`data.users.fields.phone`), or in the schema (`schema.users.phone`). */
   path: string;
   message: string;
@@ -339,8 +356,118 @@ export function audit(config: DpdpConfig<string>): Issue[] {
   checkErase(config, issues);
   checkTransfers(config, issues);
   checkNotice(config, issues);
+  checkInactivity(config, issues);
+  checkChildren(config, issues);
 
   return issues;
+}
+
+/** Field names that say a person's age: dates of birth and ages. */
+const AGE_MATCHES = new Set(["date of birth", "birth date", "birthdate", "birthday", "dob", "age"]);
+/** Field names of advertising identifiers. */
+const AD_ID_MATCHES = new Set(["advertising id", "gaid", "idfa"]);
+const TRACKING = ["tracking", "behavioural-monitoring", "targeted-advertising"];
+const PART_A = ["A1", "A2", "A3", "A4", "A5"];
+
+/** Section 9, Rules 10 to 12 and the Fourth Schedule. */
+function checkChildren(config: DpdpConfig<string>, issues: Issue[]) {
+  const children = config.children as { partA?: unknown } | undefined;
+  const adultsOnly = config.adultsOnly as { note?: unknown } | undefined;
+  const fields = Object.entries(config.data ?? {}).flatMap(([key, table]) => Object.entries(table.fields ?? {}).map(([field, def]) => ({ key, field, def })));
+
+  if (adultsOnly !== undefined) {
+    if (children) {
+      issues.push({
+        level: "error",
+        code: "children-adults-only-conflict",
+        path: "adultsOnly",
+        message: "children turns on guardian consent for the children who use your service, and adultsOnly says you refuse them. Keep children if children can use the service, adultsOnly if they can't.",
+      });
+    }
+    if (!adultsOnly || typeof adultsOnly.note !== "string" || !adultsOnly.note.trim()) {
+      issues.push({
+        level: "error",
+        code: "adults-only-note-missing",
+        path: "adultsOnly.note",
+        message: 'Say in a sentence how you refuse anyone under 18, e.g. "Date of birth asked at sign-up; anyone under 18 can\'t create an account". The evidence report shows it.',
+      });
+    }
+  } else if (!children) {
+    const signal = fields.find((f) => f.def.childSignal || AGE_MATCHES.has(guessPersonal(f.field)?.matched ?? ""));
+    if (signal) {
+      issues.push({
+        level: "warning",
+        code: "children-config-missing",
+        path: "children",
+        message: `data.${signal.key}.fields.${signal.field} can tell you a person is under 18. Section 9 requires a parent's verifiable consent before processing a child's data, and bars tracking and targeted advertising directed at children. Add children: {} to the config, and mark purposes that track with tracking. If your service refuses anyone under 18, say how with adultsOnly: { note } instead.`,
+        since: "0.7",
+      });
+    }
+  } else if (children.partA !== undefined && !PART_A.includes(children.partA as string)) {
+    issues.push({ level: "error", code: "invalid-child-exemption", path: "children.partA", message: `partA must be one of ${PART_A.join(", ")}: your class in Part A of the Fourth Schedule.` });
+  }
+
+  for (const [name, def] of Object.entries(config.purposes ?? {})) {
+    const path = `purposes.${name}`;
+    const tracking = def.tracking as unknown;
+    if (tracking !== undefined && tracking !== false && !TRACKING.includes(tracking as string)) {
+      issues.push({ level: "error", code: "invalid-tracking", path: `${path}.tracking`, message: `tracking must be false or one of ${TRACKING.join(", ")}.` });
+    }
+    const exempt = def.childExempt as { item?: unknown; note?: unknown } | undefined;
+    if (exempt !== undefined) {
+      const item = exempt?.item as string;
+      if (!exempt || typeof item !== "string" || !Object.hasOwn(CHILD_EXEMPTIONS, item)) {
+        issues.push({
+          level: "error",
+          code: "invalid-child-exemption",
+          path: `${path}.childExempt.item`,
+          message: `item must be an item of the Fourth Schedule: A1 to A5 (classes of Data Fiduciary) or B1 to B6 (purposes).`,
+        });
+      } else {
+        if (PART_A.includes(item) && children?.partA !== item) {
+          issues.push({
+            level: "error",
+            code: "child-exemption-class-mismatch",
+            path: `${path}.childExempt.item`,
+            message: `${item} exempts a class of Data Fiduciary: ${CHILD_EXEMPTIONS[item as "A1"]}. Use it only if you are one, and say so with children: { partA: "${item}" }.`,
+          });
+        }
+        if (typeof exempt.note !== "string" || !exempt.note.trim()) {
+          issues.push({
+            level: "warning",
+            code: "child-exemption-note-missing",
+            path: `${path}.childExempt.note`,
+            message: `The Fourth Schedule exempts ${item} only "to the extent necessary". Say in a sentence how you limit the processing, e.g. "Location only during the school run, kept 24 hours".`,
+            since: "0.7",
+          });
+        }
+      }
+    }
+    if (!children || exempt !== undefined) continue;
+    if (tracking === undefined) {
+      const tracked = fields.find(
+        (f) => f.def.purposes?.includes(name) && (f.def.category === "behavioural" || AD_ID_MATCHES.has(guessPersonal(f.field)?.matched ?? "")),
+      );
+      if (tracked) {
+        issues.push({
+          level: "warning",
+          code: "child-tracking-undeclared",
+          path: `${path}.tracking`,
+          message: `${name} holds data.${tracked.key}.fields.${tracked.field}, which looks like behavioural data or an advertising identifier. Section 9(3) bars tracking, behavioural monitoring and targeted advertising directed at children: set tracking to what this purpose does, or false if it does none of them.`,
+          since: "0.7",
+        });
+      }
+    }
+    if (def.basis === "legitimate-use") {
+      issues.push({
+        level: "warning",
+        code: "child-legitimate-use",
+        path: path,
+        message: `dpdp-kit doesn't ask a parent's consent for a legitimate use, but Section 9(1) asks for it "before processing any personal data of a child". If ${name} can apply to children, check that a Fourth Schedule item covers it (then set childExempt), or make it a consent purpose.`,
+        since: "0.7",
+      });
+    }
+  }
 }
 
 /** Each field's `erase` setting must be "null", "redact" or { value }. */
@@ -363,7 +490,12 @@ function checkErase(config: DpdpConfig<string>, issues: Issue[]) {
   }
 }
 
-/** Identifiers whose exposure does the most harm: government ids and bank or card numbers. */
+/**
+ * Identifiers whose exposure does the most harm: government ids and bank or card numbers.
+ * UPI ids (`upi`, `vpa`) are financial data but not here: a UPI id is a payment address people
+ * share so they can be paid, and moving money from it needs the holder's UPI PIN on their own
+ * device. Exposing one is closer to exposing a phone number than a card number.
+ */
 const HIGH_RISK_MATCHES = new Set([
   "aadhaar",
   "aadhar",
@@ -587,5 +719,83 @@ function checkNotice(config: DpdpConfig<string>, issues: Issue[]) {
       if (typeof text !== "string" || text.trim() === "") incomplete(`wording.${key}`, `Translate this sentence: ${JSON.stringify(ENGLISH_WORDING[key])}.`);
       else if (needs && !text.includes(needs)) incomplete(`wording.${key}`, `Keep ${needs} in this sentence, so the notice still shows it.`);
     }
+  }
+}
+
+const INACTIVITY_CLASSES: Record<string, string> = {
+  "e-commerce": "an e-commerce entity with at least two crore registered users in India",
+  "online-gaming": "an online gaming intermediary with at least fifty lakh registered users in India",
+  "social-media": "a social media intermediary with at least two crore registered users in India",
+};
+
+/** Rule 8(1)–(2) and the Third Schedule: only when the config sets `inactivity`. */
+function checkInactivity(config: DpdpConfig<string>, issues: Issue[]) {
+  const inactivity = config.inactivity;
+  if (!inactivity) return;
+  const what = INACTIVITY_CLASSES[inactivity.class as string];
+  if (!what) {
+    issues.push({
+      level: "error",
+      code: "invalid-inactivity-class",
+      path: "inactivity.class",
+      message: `Use "e-commerce", "online-gaming" or "social-media": the classes of the Third Schedule, counted by registered users in India. Which one applies is your own declaration.`,
+    });
+  }
+  const duration = (value: unknown, name: string, fallback: string): number | undefined => {
+    if (value === undefined) return durationMs(fallback as Duration);
+    if (isDuration(value)) return durationMs(value);
+    issues.push({ level: "error", code: "invalid-duration", path: `inactivity.${name}`, message: `${JSON.stringify(value)} is not a duration. Use e.g. "${fallback}".` });
+    return undefined;
+  };
+  const after = duration(inactivity.after, "after", "3y");
+  const warnBefore = duration(inactivity.warnBefore, "warnBefore", "7d");
+  if (after !== undefined && after > durationMs("3y")) {
+    issues.push({
+      level: "error",
+      code: "inactivity-period-too-long",
+      path: "inactivity.after",
+      message: `The Third Schedule sets three years from when the person last approached you, or from 13 May 2027 if later. Use "3y" or less.`,
+    });
+  }
+  if (inactivity.countFrom !== undefined) {
+    const from = typeof inactivity.countFrom === "string" ? indiaMidnight(inactivity.countFrom) : Number.NaN;
+    if (Number.isNaN(from) || from < indiaMidnight(RULES_PUBLISHED) || from > indiaMidnight(RULES_COMMENCE)) {
+      issues.push({
+        level: "error",
+        code: "invalid-inactivity-start",
+        path: "inactivity.countFrom",
+        message: `${JSON.stringify(inactivity.countFrom)} isn't a day the Third Schedule can count from. Use "${RULES_COMMENCE}" (Rule 8 in force, the default) or "${RULES_PUBLISHED}" (the Rules published), or a "YYYY-MM-DD" day between them.`,
+      });
+    }
+  }
+  if (warnBefore !== undefined && warnBefore < durationMs("48h")) {
+    issues.push({
+      level: "error",
+      code: "inactivity-warning-too-short",
+      path: "inactivity.warnBefore",
+      message: `Rule 8(2) requires telling the person at least 48 hours before their data is erased. Use "48h" or more; the default is "7d".`,
+    });
+  } else if (warnBefore !== undefined && after !== undefined && warnBefore >= after) {
+    issues.push({
+      level: "error",
+      code: "inactivity-warning-too-long",
+      path: "inactivity.warnBefore",
+      message: `The warning must come after the person's last activity: make warnBefore shorter than after.`,
+    });
+  }
+  const keep: readonly string[] = Array.isArray(inactivity.keep) ? inactivity.keep : [];
+  for (const p of keep) {
+    if (!config.purposes[p]) {
+      issues.push({ level: "error", code: "unknown-purpose", path: "inactivity.keep", message: `Unknown purpose ${JSON.stringify(p)}. Declare it under \`purposes\` or fix the spelling.` });
+    }
+  }
+  if (keep.length === 0) {
+    issues.push({
+      level: "warning",
+      code: "inactivity-keep-empty",
+      path: "inactivity.keep",
+      message: `Nothing is kept, so a person who comes back after three years can't sign in to their account. The Third Schedule lets you keep what they need to access their account and any virtual token you issued (a wallet balance, a gift card): list those purposes in keep. You declared ${what ?? "a class of the Third Schedule"}; that is your own declaration.`,
+      since: "0.7",
+    });
   }
 }

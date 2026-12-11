@@ -15,7 +15,7 @@ Most teams handle this with a privacy policy page and a spreadsheet. Nothing in 
 - **Handle a breach on time.** Record it, find and tell the people affected, and track the Board's 72-hour deadline (Section 8(6), Rule 7).
 - **Show who touched what.** An access log records who read whose data and why, flags reads outside a field's purpose, and keeps a year of entries (Rule 6). Encryption, tokens and masking come in `dpdp-kit/protect`.
 - **Answer rights requests on time.** Access, correction, erasure, grievance and nomination requests are recorded with due dates.
-- **Check it in CI.** `dpdp-kit audit` fails the build when the data map is inconsistent, and `--schema` catches drift between the map and your Drizzle, Prisma or Mongoose schema. The GitHub Action puts each problem on the pull request.
+- **Check it in CI.** `dpdp-kit audit` fails the build when the data map is inconsistent, and `--schema` catches drift between the map and your Drizzle, Prisma, Mongoose or plain SQL schema. The GitHub Action puts each problem on the pull request.
 
 ## Node-native
 
@@ -26,7 +26,7 @@ dpdp-kit is a TypeScript library that runs **inside your Node.js process**, not 
 - **Your own database.** Records go into your own Postgres through the Drizzle setup you already have.
 - **Fits your Node stack.** Typed config, guards for Express, Hono, Fastify and NestJS, a CLI for CI. Works with ESM, `require()` and TypeScript.
 
-> **Not legal advice.** dpdp-kit helps you put compliance into practice; it does not make an app compliant on its own. Section and Rule references point you to the text so you can check them. Have your own lawyer review your purposes, notices and retention periods. [Who does what](../responsibility/) lists every duty, and which part dpdp-kit does.
+> dpdp-kit helps you put compliance into practice; it does not make an app compliant on its own. Section and Rule references point you to the text so you can check them. Have your own lawyer review your purposes, notices and retention periods. [Who does what](responsibility/) lists every duty, and which part dpdp-kit does.
 
 ## Requirements
 

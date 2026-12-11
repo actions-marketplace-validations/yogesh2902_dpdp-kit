@@ -18,6 +18,11 @@ await import("dpdp-kit/hono");
   if (!md.startsWith("# DPDP Act evidence: Smoke")) fail("formatEvidence");
 }
 {
+  const { RULES_COMMENCE, warningNotice } = await import("dpdp-kit");
+  const notice = warningNotice(defineConfig({ fiduciary: { name: "S" }, purposes: { a: { basis: "legitimate-use", retain: "while-active" } }, data: {} }), { lastActiveAt: "2026-12-01T00:00:00Z", eraseOn: "2030-05-12T18:30:00Z" });
+  if (RULES_COMMENCE !== "2027-05-13" || !notice.text.includes("13 May 2030")) fail("inactivity warningNotice");
+}
+{
   const { createHandlers } = await import("dpdp-kit/next");
   const { GET } = createHandlers(createDpdp({ config: defineConfig({ fiduciary: { name: "S" }, purposes: { a: { basis: "legitimate-use", retain: "while-active" } }, data: {}, rights: { how: "email" } }), store: memoryStore() }), { base: "/p", subject: () => undefined });
   const res = await GET(new Request("http://x/p/rights"));
@@ -48,8 +53,27 @@ await import("dpdp-kit/hono");
   const { PrivacyCentre } = await import("dpdp-kit/react");
   const centre = renderToString(createElement(DpdpProvider, { options: { fetch: () => Promise.reject(new Error("no")) } }, createElement(PrivacyCentre)));
   if (!centre.includes('class="dpdp-centre"') || !centre.includes("Loading…")) fail("dpdp-kit/react <PrivacyCentre> server render");
+  const { AgeQuestion, GuardianConsent } = await import("dpdp-kit/react");
+  const kids = renderToString(createElement(DpdpProvider, { options: { fetch: () => Promise.reject(new Error("no")) } }, createElement(AgeQuestion), createElement(GuardianConsent, { ward: "k" })));
+  if (!kids.includes("Are you 18 or over?") || !kids.includes("dpdp-guardian")) fail("dpdp-kit/react children's screens server render");
   const css = createRequire(import.meta.url).resolve("dpdp-kit/react/styles.css");
   if (!css.endsWith("dist/react.css")) fail(`dpdp-kit/react/styles.css resolves to ${css}`);
+}
+{
+  // Children: only a checked guardian's consent counts, from the built package.
+  const { guardianOf } = await import("dpdp-kit");
+  const dpdp = createDpdp({
+    config: defineConfig({ fiduciary: { name: "S" }, purposes: { a: { basis: "consent", retain: "while-active", tracking: false } }, data: {}, children: {} }),
+    store: memoryStore(),
+    verifyGuardian: () => ({ ok: true, method: "held-records" }),
+  });
+  await dpdp.guardians.setAge("kid", { status: "child", basis: "self-declared" });
+  await dpdp.consent.grant("kid", ["a"]);
+  if ((await dpdp.consent.check("kid", "a")).reason !== "guardian-required") fail("children: a child's own grant counted");
+  await dpdp.guardians.link("kid", "mum", { kind: "parent" });
+  await dpdp.guardians.verify("kid", {});
+  const event = await dpdp.consent.grant("kid", ["a"], { guardian: "mum" });
+  if (!(await dpdp.consent.has("kid", "a")) || guardianOf(event)?.guardianId !== "mum") fail("children: guardian consent");
 }
 await import("dpdp-kit/fastify");
 await import("dpdp-kit/nestjs");
@@ -126,6 +150,28 @@ if (drifted.code !== 1 || !drifted.stdout.includes("schema.users.aadhaar_number"
 }
 console.log("✔ dpdp-kit audit --schema");
 
+// 4b. init writes a config that the audit passes, importing dpdp-kit itself (inside this package,
+// so "dpdp-kit" resolves to dist/)
+{
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const dir = mkdtempSync(".smoke-init-");
+  try {
+    const draft = execFileSync(process.execPath, ["dist/cli.js", "init", "--stdout", "--schema", "test/fixtures/schema.prisma"], { encoding: "utf8" });
+    writeFileSync(`${dir}/dpdp.config.ts`, draft);
+    const result = (() => {
+      try {
+        return { code: 0, stdout: execFileSync(process.execPath, ["dist/cli.js", "audit", "--config", `${dir}/dpdp.config.ts`, "--schema", "test/fixtures/schema.prisma"], { encoding: "utf8" }) };
+      } catch (err) {
+        return { code: err.status, stdout: String(err.stdout) };
+      }
+    })();
+    if (result.code !== 0 || !result.stdout.includes("0 error(s)")) fail(`dpdp-kit init output should pass the audit:\n${result.stdout}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("✔ dpdp-kit init");
+
 // 5. Rights request + erasure running through the built package
 {
   const { memoryData } = await import("dpdp-kit");
@@ -177,7 +223,10 @@ console.log("✔ breach records");
   const kit = createDpdp({ config, store: prismaStore(prisma) });
   await kit.consent.grant("u1", ["promo"]);
   if ((await kit.consent.verify("u1")).ok !== true) fail("prisma store chain");
-  if (prismaSchema(PRISMA_MODELS).tables.length !== 7) fail("PRISMA_MODELS parse");
+  const store = prismaStore(prisma);
+  await store.touchSubject("u1", "2026-12-02T10:00:00.000Z");
+  if ((await store.getSubject("u1"))?.lastActiveAt !== "2026-12-02T10:00:00.000Z") fail("prisma subject store");
+  if (prismaSchema(PRISMA_MODELS).tables.length !== 8) fail("PRISMA_MODELS parse");
   await db.close();
 }
 console.log("✔ dpdp-kit/prisma + dpdp-kit/postgres");

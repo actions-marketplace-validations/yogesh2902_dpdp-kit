@@ -26,8 +26,35 @@ export {
 } from "./breach.js";
 export { audit, hasErrors, isHighRisk, type Issue, type IssueLevel } from "./audit.js";
 export {
+  type AgeBasis,
+  type ChildHistoryEntry,
+  type ConsentCheck,
+  type ConsentDenial,
+  GUARDIAN_EVIDENCE,
+  GUARDIAN_METHODS,
+  type GuardianEvidence,
+  type GuardianKind,
+  type GuardianLink,
+  type GuardianMethod,
+  guardianOf,
+  type Guardians,
+  RESERVED_EVIDENCE_PREFIX,
+  RULE_10_METHODS,
+  RULE_11_METHODS,
+  type SetAgeInput,
+  type SubjectStatus,
+  type VerifyGuardianInput,
+  type VerifyGuardianResult,
+} from "./children.js";
+export {
   type Basis,
   type Category,
+  CHILD_EXEMPTIONS,
+  type ChildClass,
+  type ChildExemptItem,
+  type ChildPurpose,
+  type ChildrenConfig,
+  type ChildTracking,
   type DpdpConfig,
   defineConfig,
   type ErasedValue,
@@ -37,6 +64,8 @@ export {
   type LegalHold,
   LEGITIMATE_USES,
   type LegitimateUse,
+  type InactivityClass,
+  type InactivityConfig,
   type PersonalField,
   type ProcessorDef,
   type TransfersConfig,
@@ -66,6 +95,7 @@ export {
   type SavedNotice,
 } from "./notice.js";
 export {
+  type ChildrenEvidence,
   describeRetention,
   type EvidenceReport,
   formatEvidence,
@@ -77,6 +107,7 @@ export {
 export { type ConsentStats, isStatsStore, type StatsStore, type TaskCounts } from "./stats.js";
 export {
   type AdminRequestsResponse,
+  type AgeResponse,
   type ApiOptions,
   type ConsentsResponse,
   type CorrectResponse,
@@ -95,6 +126,9 @@ export {
   type PersonRequest,
   type PurposeStatus,
   type RequestsResponse,
+  type VerifyWardResponse,
+  type Ward,
+  type WardsResponse,
   type WithdrawResponse,
 } from "./http.js";
 export {
@@ -113,6 +147,25 @@ export {
 } from "./dpdp.js";
 export { type Duration, durationMs, isDuration } from "./duration.js";
 export {
+  type ActivityRow,
+  addPeriod,
+  DEFAULT_INACTIVITY_PERIOD,
+  DEFAULT_WARN_BEFORE,
+  type InactivityEvents,
+  type InactivityEvidence,
+  type InactivityNotice,
+  type InactivityReport,
+  type InactivityStatus,
+  type InactivityWarning,
+  inactivityBounds,
+  inactivityStatus,
+  MIN_WARNING_HOURS,
+  INACTIVITY_REASON_KEY,
+  RULES_COMMENCE,
+  RULES_PUBLISHED,
+  warningNotice,
+} from "./inactivity.js";
+export {
   type ErasurePlan,
   type ErasureReason,
   type FieldPlan,
@@ -126,6 +179,7 @@ export { type AccessLogOptions, CONSENT_REQUIRED_BODY, type GuardOptions } from 
 export { isNoticeLanguage, NOTICE_LANGUAGES, type NoticeLanguage } from "./languages.js";
 export { type Confidence, guessPersonal, type PersonalGuess, tokenize } from "./personal.js";
 export { checkSchema, type Schema, type SchemaColumn, type SchemaTable } from "./schema-check.js";
+export { sqlSchema } from "./sql-schema.js";
 export {
   type ConsentAction,
   type ConsentEvent,
@@ -159,3 +213,4 @@ export {
 } from "./retention.js";
 export { type AccessSummary, type Acknowledgement, DEFAULT_RESPONSE_WITHIN, type RightsInfo } from "./rights.js";
 export { formatSafeguards, type Safeguard, type SafeguardStatus, safeguardsReport } from "./safeguards.js";
+export { type AgeBasisCount, type AgeStatus, type InactiveCursor, isSubjectStore, type Subject, type SubjectCounts, type SubjectStore, type SubjectWrite } from "./subjects.js";

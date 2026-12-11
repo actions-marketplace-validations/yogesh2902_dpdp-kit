@@ -1,7 +1,35 @@
 ---
 title: Audit and CI
-description: Fail the build when the data map is wrong, or when it drifts from your database.
+description: Start a config from your schema, then fail the build when the data map is wrong or drifts from your database.
 ---
+
+## Start with init
+
+No config yet? `init` reads your schema and writes a first draft of `dpdp.config.ts`:
+
+```bash
+npx dpdp-kit init                                  # finds the schema itself
+npx dpdp-kit init --schema prisma/schema.prisma    # or say where it is
+```
+
+Without `--schema` it looks, in order, for `prisma/schema.prisma` or a `prisma/schema/` folder, the `schema` in `drizzle.config.*` (one file or folder; with several, pass `--schema`), `src/db/schema.ts`, `src/models.ts`, and Supabase's `supabase/schemas/`, `supabase/migrations/`, or `.sql` files in `supabase/` itself.
+
+A table's own `id` is whose row it is for tables named for people (`users`, `customers`). A table that links to another people table uses the link instead: `project_members.user_id`, or `customers.user_id` when there's a `users` table. A foreign key to a people table outside the schema counts too, so a Supabase `profiles` table whose `id` references `auth.users` uses `id`.
+
+The draft maps every column whose name looks personal, the same way the [drift check](#catch-schema-drift) recognises them:
+
+- **One purpose to start**, `account`, with `basis: "consent"` and a TODO description. Which purposes you have, and whether each rests on consent or a legitimate use, is your company's decision. Split it up and change it.
+- **Whose rows they are.** A users, customers or members table uses its own `id`. Other tables use a `user_id`, `customer_id`, `member_id` or `owner_id` column, or a foreign key to the users table. A table with personal columns and none of these is left commented out with a TODO.
+- **Clear cases** (phone, email, Aadhaar, date of birth) are mapped with their category. Columns that are personal only sometimes, like `name` or `city`, are mapped with `// TODO: confirm`. In a table with no subject column they go in `notPersonal` with a TODO instead.
+- **Erase settings the column can take**, by the same check the audit runs: `"redact"` for a `NOT NULL` text column, a placeholder per person for a `NOT NULL` email, which is often `UNIQUE` too.
+- **`childSignal: true`** on date of birth and age columns.
+- The fiduciary name from `package.json`, and `minimumRetention: "1y"`.
+
+`dpdp-kit audit --schema` on the same schema then reports no errors. It still warns about what only you can fill in: grievance and DPO contacts, how people make requests, your security safeguards, and how high-risk fields such as Aadhaar numbers are protected. Those warnings are the to-do list.
+
+`init` won't overwrite a config: pass `--force` to replace it, `--out <file>` to write somewhere else, or `--stdout` to print the draft.
+
+Every command prints its options with `--help` (`npx dpdp-kit init --help`). An option it doesn't know, or one missing its value, stops it with exit code 1 before it reads or writes anything.
 
 ## Run the audit
 
@@ -17,18 +45,19 @@ npx dpdp-kit audit --strict   # also fail on warnings
              Add where people can raise a grievance. Section 8(10) requires a grievance mechanism, and Section 5(1)(ii) requires the notice to say how to use it.
 ```
 
-Warnings from checks added in the current minor version are shown, but don't fail `--strict` until the next one, so upgrading doesn't break your build. In 0.5 those are `processor-countries-missing` and `foreign-state-transfer`.
+Warnings from checks added in the current minor version are shown, but don't fail `--strict` until the next one, so upgrading doesn't break your build. In 0.7 those are `inactivity-keep-empty` and the [children](../children/#what-the-audit-checks) warnings: `children-config-missing`, `child-tracking-undeclared`, `child-legitimate-use` and `child-exemption-note-missing`.
 
 The config is found automatically (`dpdp.config.ts` and similar), or pass `--config path`. The same checks run when the app starts: `createDpdp` throws if the config has errors.
 
 ## Catch schema drift
 
-A data map is only useful while it matches the database. Point the audit at your Drizzle schema (Postgres, MySQL or SQLite), your Prisma schema or your Mongoose models:
+A data map is only useful while it matches the database. Point the audit at your Drizzle schema (Postgres, MySQL or SQLite), your Prisma schema, your Mongoose models, or the SQL that creates your tables:
 
 ```bash
-npx dpdp-kit audit --schema src/db/schema.ts
+npx dpdp-kit audit --schema src/db/schema.ts       # or a folder of Drizzle schema files
 npx dpdp-kit audit --schema prisma/schema.prisma   # or a folder of .prisma files
 npx dpdp-kit audit --schema src/models.ts          # a file that exports Mongoose models
+npx dpdp-kit audit --schema supabase/migrations    # plain SQL: a .sql file, or a folder of them
 ```
 
 ```
@@ -59,7 +88,17 @@ Columns that describe data rather than hold it, such as `email_verified_at`, `ph
 notPersonal: ["products.name", "branches.*"], // database table and column names
 ```
 
-From code, `checkSchema(config, drizzleSchema(schema))` returns the same issues. `drizzleSchema` comes from `dpdp-kit/drizzle`, `prismaSchema(text)` from `dpdp-kit/prisma`, and `mongooseSchema(models)` from `dpdp-kit/mongodb`. Mongoose models are tables named after their collections, with the model name as a key; nested fields are paths like `profile.phone`, and `id` means `_id`.
+A nested Mongoose field is named by its full path, such as `"leads.profile.phone"`.
+
+### Plain SQL and Supabase
+
+With no ORM schema, point `--schema` at the SQL instead: one `.sql` file, such as a `pg_dump --schema-only` or `supabase db dump`, or a folder of them, such as `supabase/migrations`. A folder's files are read in name order, the order migration tools run them in. A folder with `.sql` files in it is read as SQL even if it holds code too, so `--schema supabase` never runs your Edge Functions; files under `supabase/functions/` are never imported at all. To read Drizzle tables or Mongoose models from a folder that also holds SQL migrations, point `--schema` at the schema file itself.
+
+It reads `CREATE TABLE` (with `IF NOT EXISTS`, `NOT NULL`, `DEFAULT`, `PRIMARY KEY`, `UNIQUE`, `REFERENCES … ON DELETE`, and table constraints) and the `ALTER TABLE` changes after it: `ADD COLUMN [IF NOT EXISTS]`, `DROP COLUMN`, `RENAME`, `ALTER COLUMN … SET` or `DROP NOT NULL` and `TYPE`, `ADD` and `DROP CONSTRAINT`, and `DROP TABLE`. Everything else is skipped: functions, triggers, policies, `do $$ … $$` blocks, grants, comments and inserts. The SQL is parsed, never run.
+
+Tables in `public` are named without the schema (`profiles`, or `public.profiles` in the data map); tables in other schemas keep it (`billing.invoices`), and so must the data map. Supabase creates `auth.users` and `storage.objects` itself, so they're never in your SQL: a data map table in a schema your SQL doesn't define is left unchecked, while one in `public`, or in a schema your SQL creates, must exist. Account deletion still counts it, so a held table that references `auth.users` with `ON DELETE CASCADE` is caught. A foreign key to a table the SQL doesn't create keeps its name (`auth.users`). Bare names are lowercased, as Postgres does; quoted names keep their case. SQLite and MySQL table definitions are read too.
+
+From code, `checkSchema(config, drizzleSchema(schema))` returns the same issues. `drizzleSchema` comes from `dpdp-kit/drizzle`, `prismaSchema(text)` from `dpdp-kit/prisma`, `mongooseSchema(models)` from `dpdp-kit/mongodb`, and `sqlSchema(text)` from `dpdp-kit`. Mongoose models are tables named after their collections, with the model name as a key; nested fields are paths like `profile.phone`, and `id` means `_id`.
 
 With Prisma, the data map can use model and field names or the database's: `table: "User"` and `table: "users"` both work for a model with `@@map("users")`, and so do `phoneNumber` and `phone_number` for a field with `@map("phone_number")`. The same goes for `notPersonal`.
 
@@ -84,7 +123,7 @@ jobs:
       - run: npm ci                       # so your config can import dpdp-kit
       - uses: yogesh2902/dpdp-kit@v0
         with:
-          schema: src/db/schema.ts        # optional: Drizzle, prisma/schema.prisma or Mongoose models
+          schema: src/db/schema.ts        # optional: Drizzle, prisma/schema.prisma, Mongoose models or SQL (supabase/migrations)
           # config: dpdp.config.ts        # default: found automatically
           # strict: true                  # fail on warnings too
           # working-directory: apps/api   # for monorepos

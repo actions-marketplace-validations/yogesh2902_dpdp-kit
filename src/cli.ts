@@ -1,22 +1,33 @@
 #!/usr/bin/env node
+import { runInit } from "./init.js";
 import { runAudit, runEvidence, runSafeguards } from "./run-audit.js";
 
 const HELP = `dpdp-kit — DPDP Act tooling for Node.js
 
 Usage:
+  dpdp-kit init [--schema <file>] [--out <file>] [--stdout] [--force]
   dpdp-kit audit [--config <file>] [--schema <file>] [--strict] [--format text|github]
   dpdp-kit safeguards [--config <file>] [--strict]
   dpdp-kit evidence [--config <file>] [--static] [--format markdown|json] [--out <file>]
+  dpdp-kit <command> --help
 
-  Checks your data map and purposes. With --schema, also compares the data map with your
-  Drizzle, Prisma or Mongoose schema: personal-looking columns missing from the map, map entries that no
-  longer exist, and erase settings a column can't take.
+  init writes a starter dpdp.config.ts from your schema: personal-looking columns mapped to one
+  purpose, with TODOs where you have to decide. Without --schema it looks for prisma/schema.prisma,
+  prisma/schema/, the schema in drizzle.config.*, src/db/schema.ts, src/models.ts,
+  supabase/schemas/, supabase/migrations/ and .sql files in supabase/. It won't overwrite a config unless you pass --force;
+  --stdout prints the config instead.
+
+  audit checks your data map and purposes. With --schema, also compares the data map with your
+  Drizzle, Prisma, Mongoose or plain SQL schema: personal-looking columns missing from the map, map
+  entries that no longer exist, and erase settings a column can't take.
 
 Options:
   --config <file>   Config file (default: dpdp.config.ts / .mts / .js / .mjs)
-  --schema <file>   Drizzle schema file (Postgres, MySQL or SQLite), e.g. src/db/schema.ts,
+  --schema <file>   Drizzle schema file (Postgres, MySQL or SQLite), e.g. src/db/schema.ts (or a folder of them),
                     or Prisma schema, e.g. prisma/schema.prisma (or a folder of .prisma files)
                     or a file that exports Mongoose models, e.g. src/models.ts
+                    or plain SQL, e.g. schema.sql (or a folder of .sql files, e.g. supabase/migrations;
+                    a folder with .sql files is read as SQL, and code in it is never run)
   --strict          Fail on warnings too
   --format github   Also print GitHub Actions annotations, so problems show on the pull request
 
@@ -31,7 +42,7 @@ Options:
 
 const [command, ...rest] = process.argv.slice(2);
 
-const commands: Record<string, typeof runAudit> = { audit: runAudit, safeguards: runSafeguards, evidence: runEvidence };
+const commands: Record<string, typeof runAudit> = { init: runInit, audit: runAudit, safeguards: runSafeguards, evidence: runEvidence };
 const run = command !== undefined && Object.hasOwn(commands, command) ? commands[command] : undefined;
 
 if (run) {
